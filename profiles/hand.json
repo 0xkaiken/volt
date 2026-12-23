@@ -1,0 +1,13 @@
+{
+  "vram_mib": 16,
+  "model_mib": 8,
+  "kv_bytes": 1048576,
+  "context": 8,
+  "batch": 1,
+  "load_us": 3000,
+  "prefill_us": 1000,
+  "decode_us": 2000,
+  "batch_permille": 500,
+  "idle_mw": 10000,
+  "active_mw": 50000
+}

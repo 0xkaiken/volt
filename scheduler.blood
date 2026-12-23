@@ -1,0 +1,95 @@
+namespace volt
+
+@derive(Copy, Eq, cli.Value, std.Json)
+priv enum Policy {
+    @std.Json(rename_all: "kebab-case") Fifo,
+    LeastLoaded,
+    DeadlineAware,
+    EnergyAware,
+}
+
+@derive(Copy)
+priv struct Settings {
+    priv gpus: u64 = 64
+    priv policy: Policy = .Fifo
+    priv coalesce_us: u64 = 8000
+    priv details: bool = false
+    priv paired: bool = false
+}
+
+// The scheduler never sees Gpu.due, decode targets, or the observed output vector.
+// Only idle GPUs can open a batch; these fields describe this dispatch round.
+@derive(Copy)
+priv struct Offer {
+    priv gpu: u64
+    priv warm: bool
+    priv assigned: u64
+    priv width: u64 = 0
+    priv reserved: u64 = 0
+    priv prompts: u64 = 0
+    priv predicted: u64 = 0
+    priv deadline: u64 = std.u64.MAX
+}
+
+priv fn priority(policy: Policy, t: Ticket) -> u64 {
+    match policy {
+        .Fifo | .LeastLoaded => t.arrival,
+        .DeadlineAware | .EnergyAware => t.deadline,
+    }
+}
+
+priv fn estimate(t: Ticket) -> u64 { std.num.min(t.limit, 64) }
+
+priv fn extend(o: Offer, t: Ticket) -> Offer {
+    Offer {
+        width: o.width + 1, prompts: o.prompts + t.prompt,
+        reserved: o.reserved + t.prompt + t.limit,
+        deadline: std.num.min(o.deadline, t.deadline),
+        predicted: std.num.max(o.predicted, estimate(t)), ..o
+    }
+}
+
+priv fn service(p: Profile, o: Offer) -> u64 {
+    if o.width == 0 { return 0 }
+    let load: u64 = if o.warm { 0 } else { p.load_us }
+    load + p.prefill_us * o.prompts + decode_step(p, o.width) * o.predicted
+}
+
+// The energy policy can coalesce arrivals, but never waits for a future request
+// past the head's predicted slack. A change of head cannot extend an armed timer.
+priv fn wake_time(cfg: Settings, p: Profile, t: Ticket, pending: u64, now: u64, armed: u64) -> u64 {
+    if !(cfg.policy is .EnergyAware) || pending >= p.batch || cfg.coalesce_us == 0 { return now }
+    let cold = p.load_us + t.prompt * p.prefill_us + estimate(t) * p.decode_us
+    if t.deadline <= now + cold { return now }
+    std.num.min(armed, std.num.min(t.arrival + cfg.coalesce_us, t.deadline - cold))
+}
+
+priv fn choose(policy: Policy, p: Profile, offers: Vec<Offer>, t: Ticket, open: u64, now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score: f64 = 0.0
+    let need = t.prompt + t.limit
+    let capacity = kv_capacity(p)
+    for i in 0..offers.len() {
+        let o = offers[i]
+        if (o.width == 0 && open == 0) || o.width == p.batch || o.reserved + need > capacity { continue }
+        let score = match policy {
+            .Fifo => return .Some(i),
+            .LeastLoaded => (o.width * (MAX_REQUESTS + 1) + o.assigned).to_f64(),
+            .DeadlineAware => service(p, extend(o, t)).to_f64(),
+            .EnergyAware => {
+                let after = extend(o, t)
+                let work = service(p, after)
+                let finish = now + work
+                let late = std.num.max(finish, after.deadline) - after.deadline
+                // Marginal dynamic nJ plus a penalty for delaying the earliest lane.
+                (work - service(p, o)).to_f64() * (p.active_mw - p.idle_mw).to_f64() +
+                    8.0 * late.to_f64() * p.active_mw.to_f64()
+            },
+        }
+        if best.is_none() || score < best_score {
+            best = .Some(i)
+            best_score = score
+        }
+    }
+    best
+}

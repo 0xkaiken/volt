@@ -1,0 +1,31 @@
+#!/bin/sh
+# Prefer the isolated WSL toolchain when installed, otherwise use the host PATH.
+set -eu
+root="$HOME/.local/opt/volt"
+if [ -x "$root/blood-0.0.20/blood" ]; then
+    PATH="$root/blood-0.0.20:$PATH"
+fi
+if [ -z "${BLOOD_CC:-}" ]; then
+    if [ -x "$root/clang-18/usr/bin/clang-18" ]; then
+        export BLOOD_CC="$root/clang-18/usr/bin/clang-18"
+        export LD_LIBRARY_PATH="$root/clang-18/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    elif command -v clang-18 >/dev/null 2>&1; then
+        export BLOOD_CC=clang-18
+    fi
+fi
+# DrvFS exposes read-only files as executable (0555 instead of 0444). Blood
+# correctly rejects that change to the locked dependency tree. Keep the package
+# mount and incremental store on Linux; never weaken the lock or change /mnt.
+case "$(stat -f -c %T .)" in
+    9p|v9fs|drvfs)
+        project=$PWD
+        key=$(printf '%s' "$project" | sha256sum | cut -d' ' -f1)
+        cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/volt/$key
+        mkdir -p "$cache"
+        exec 9>"$cache/.lock"
+        flock 9
+        rsync -rc --delete --exclude='*/' --include='/*.blood' --include='/package.lock' --exclude='*' ./ "$cache/"
+        cd "$cache"
+        ;;
+esac
+exec blood "$@"

@@ -1,0 +1,142 @@
+namespace volt
+
+priv fn hand() -> Profile {
+    Profile {
+        vram_mib: 16, model_mib: 8, kv_bytes: 1048576, context: 8, batch: 1,
+        load_us: 3000, prefill_us: 1000, decode_us: 2000, batch_permille: 500,
+        idle_mw: 10000, active_mw: 50000,
+    }
+}
+
+priv fn rows(data: str) -> Traffic fails { Invalid } {
+    read_trace("$TRACE_HEADER\n$data")?
+}
+
+priv fn single() -> Settings { Settings { gpus: 1, details: true } }
+
+priv fn full() -> Vec<Limit> { [Limit { at: 0, mw: 50000 }] }
+
+test "FIFO hand oracle includes the idle prefix, one cold load, and a warm job" {
+    let work = rows("1000,2,2,4,9000\n2000,1,1,4,10000\n")?
+    let s = simulate(single(), hand(), work, full())?
+    assert s.details[0].first_us == .Some(8000)
+    assert s.details[0].end_us == 10000 && s.details[0].outcome is .Met
+    assert s.details[1].start_us == .Some(10000) && s.details[1].end_us == 13000
+    assert s.details[1].outcome is .Late
+    assert s.totals.loads == 1 && s.totals.tokens == 3 && s.totals.waited == 1
+    assert s.meter.busy_us == 12000 && s.meter.energy == Energy { mj: 610 }
+    assert s.totals.kv_token_us == 12000.0 && s.meter.reserved_token_us == 69000.0
+    let r = report(move s, hand(), 1, full(), 13000)
+    assert r.mean_ttft_us == .Some(9000.0) && r.mean_tpot_us == .Some(2000.0)
+    assert r.p95_latency_us == .Some(11000) && r.joules_per_slo == .Some(0.61)
+    assert r.peak_queue == 1 && r.slo_met == 1 && r.slo_violations == 1
+}
+
+test "batch lanes retire separately and the remaining decode speeds up" {
+    let p = Profile { batch: 2, load_us: 0, ..hand() }
+    let work = rows("0,1,3,3,10000\n0,2,1,2,6000")?
+    let s = simulate(single(), p, work, full())?
+    assert s.details[0].id == 1 && s.details[0].end_us == 6000
+    assert s.details[1].first_us == .Some(6000) && s.details[1].end_us == 10000
+    assert s.totals.batches == 1 && s.totals.tokens == 4 && s.totals.met == 2
+    assert s.totals.kv_token_us == 19000.0 && s.meter.reserved_token_us == 64000.0
+    assert s.totals.peak_reserved == 8 && s.meter.energy == Energy { mj: 500 }
+}
+
+test "KV admission reserves the declared limit, not the realized length" {
+    let p = Profile { context: 16, batch: 2, ..hand() }
+    let work = rows("0,4,1,2,30000\n0,1,1,2,30000\n0,7,1,2,30000")?
+    let s = simulate(single(), p, work, full())?
+    assert s.totals.capacity == 1 && s.totals.peak_reserved == 6
+    assert s.totals.batches == 2 && s.totals.waited == 1
+    assert s.details[0].outcome is .Capacity && s.details[0].id == 2
+    assert s.details[2].start_us == .Some(9000)
+}
+
+test "cut mid decode retains partial work and charges idle during suspension" {
+    let p = Profile { load_us: 0, ..hand() }
+    let work = rows("0,1,4,4,11000\n7000,1,1,1,10000")?
+    let limits = read_limits("at_us,budget_mw\n0,50000\n6000,10000\n10000,50000")?
+    let s = simulate(single(), p, work, limits)?
+    assert s.details[0].interrupted && s.details[0].first_us == .Some(3000)
+    assert s.details[0].end_us == 13000 && s.details[1].start_us == .Some(13000)
+    assert s.meter.now == 16000 && s.meter.energy == Energy { mj: 640 }
+    assert s.totals.kv_token_us == 34000.0 && s.totals.tokens == 5
+    assert s.meter.windows[1].peak_paused == 1 && s.meter.windows[1].queue_at_end == 1
+    assert s.totals.met == 1 && s.totals.late == 1
+}
+
+test "repeated cuts in load, prefill and decode resume without redoing work" {
+    let work = rows("0,2,4,4,25000")?
+    let limits = read_limits("at_us,budget_mw\n0,50000\n1000,10000\n3000,50000\n6000,10000\n7000,50000\n11000,10000\n13000,50000\n15000,10000\n18000,50000")?
+    let s = simulate(single(), hand(), work, limits)?
+    // 13 ms work, 8 ms idle. Decoding pauses at 1.5 then 2.5 steps.
+    assert s.meter.busy_us == 13000 && s.meter.now == 21000
+    assert s.details[0].first_us == .Some(10000) && s.details[0].end_us == 21000
+    assert s.totals.interrupted == 1 && s.totals.loads == 1
+    assert s.totals.kv_token_us == 46000.0 && s.meter.energy == Energy { mj: 730 }
+}
+
+test "a reduced pool resumes older work before accepting a new request" {
+    let p = Profile { load_us: 0, ..hand() }
+    let work = rows("0,1,1,2,20000\n0,1,3,3,20000\n2000,1,1,1,20000")?
+    let limits = read_limits("at_us,budget_mw\n0,100000\n1000,60000")?
+    let s = simulate(Settings { gpus: 2, details: true }, p, work, limits)?
+    assert s.details[0].end_us == 3000 && s.details[0].gpu == .Some(0)
+    assert s.details[1].interrupted && s.details[1].end_us == 9000
+    assert s.details[2].start_us == .Some(9000) && s.details[2].end_us == 12000
+    assert s.meter.windows[1].peak_active == 1 && s.meter.windows[1].peak_paused == 1
+    assert s.meter.energy == Energy { mj: 760 }
+}
+
+test "a permanent outage distinguishes interrupted jobs from power rejection" {
+    let p = Profile { load_us: 0, ..hand() }
+    let work = rows("0,1,4,4,10000\n2000,1,1,1,10000\n6000,1,1,1,10000")?
+    let limits = read_limits("at_us,budget_mw\n0,50000\n6000,10000")?
+    let s = simulate(single(), p, work, limits)?
+    assert s.totals.cancelled == 1 && s.totals.no_power == 2
+    assert s.totals.tokens == 2 && s.meter.now == 6000
+    let r = report(move s, p, 1, limits, 8000)
+    assert r.completed == 0 && r.energy_j == 0.32
+    assert r.joules_per_slo.is_none() && r.p95_latency_us.is_none() && r.mean_tpot_us.is_none()
+}
+
+test "a completion exactly at a power cut succeeds before same-time admission" {
+    let work = rows("0,1,1,1,6000\n6000,1,1,1,20000")?
+    let limits = read_limits("at_us,budget_mw\n0,50000\n6000,10000")?
+    let s = simulate(single(), hand(), work, limits)?
+    assert s.totals.met == 1 && s.totals.no_power == 1 && s.totals.cancelled == 0
+    assert s.details[0].end_us == 6000 && s.details[0].outcome is .Met
+}
+
+test "one-shot and split energy match across a large horizon and retain nJ" {
+    let one = Energy {}
+    let split = Energy {}
+    integrate(mut one, 1000000001, 1000000000001)
+    integrate(mut split, 1000000001, 999999999999)
+    integrate(mut split, 1000000001, 2)
+    assert one == split && one.tail_nj == 1 && one.mj == 1000000001001000
+}
+
+test "idle padding covers future budget changes without inventing work" {
+    let work = rows("0,1,1,1,10000")?
+    let limits = read_limits("at_us,budget_mw\n0,50000\n7000,10000")?
+    let s = simulate(single(), hand(), work, limits)?
+    let r = report(move s, hand(), 1, limits, 10000)
+    assert r.drained_us == 6000 && r.energy_j == 0.34 && r.gpu_utilization == .Some(0.6)
+    assert r.windows[1].energy_j == 0.03 && r.windows[1].peak_active == 0
+    assert r.requests_per_s == .Some(100.0) && r.tokens_per_s == .Some(100.0)
+}
+
+test "malformed and impossible inputs fail before a simulation can stall" {
+    assert (try rows("2,1,1,1,1\n1,1,1,1,1")).is_err()
+    assert (try rows("0,1,2,1,2")).is_err()
+    assert (try rows("0,1,0,1,2")).is_err()
+    assert (try rows("0,1,1,x,2")).is_err()
+    assert (try read_limits("at_us,budget_mw\n1,50000")).is_err()
+    assert (try read_limits("at_us,budget_mw\n0,50000\n0,10000")).is_err()
+    let work = rows("0,1,1,1,1")?
+    assert (try simulate(single(), hand(), work, [Limit { at: 0, mw: 9999 }])).is_err()
+    assert (try validate_profile(Profile { kv_bytes: 0, ..hand() })).is_err()
+    assert (try validate_profile(Profile { batch: 0, ..hand() })).is_err()
+}

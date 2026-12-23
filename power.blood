@@ -1,0 +1,110 @@
+namespace volt
+
+@derive(Copy)
+priv struct Limit { priv at: u64, priv mw: u64 }
+
+priv fn read_limits(text: str) -> Vec<Limit> fails { Invalid } {
+    let rows = text.lines()
+    if rows.len() < 2 || rows[0] != "at_us,budget_mw" {
+        fail Invalid { message: "power: expected at_us,budget_mw and at least one limit" }
+    }
+    let limits: Vec<Limit> = []
+    for i in 1..rows.len() {
+        let line = i + 1
+        let f = rows[i].split(",")
+        if f.len() != 2 { fail Invalid { message: "power line $line: expected two columns" } }
+        let at = decimal(f[0], line)?
+        let mw = decimal(f[1], line)?
+        if at > MAX_TIME || (i == 1 && at != 0) || (i > 1 && at <= limits[i - 2].at) {
+            fail Invalid { message: "power line $line: start at zero, then strictly increasing timestamps" }
+        }
+        limits.push(Limit { at, mw })
+    }
+    limits
+}
+
+priv fn power(p: Profile, gpus: u64, active: u64) -> u64 {
+    p.idle_mw * gpus + (p.active_mw - p.idle_mw) * active
+}
+
+priv fn slots(p: Profile, gpus: u64, budget: u64) -> u64 {
+    let headroom = budget - gpus * p.idle_mw
+    std.num.min(gpus, headroom / (p.active_mw - p.idle_mw))
+}
+
+// mW * us = nJ. Carry sub-mJ remainders so a large cluster can run for days
+// without either overflowing a single nJ counter or rounding each interval.
+@derive(Copy, Eq)
+priv struct Energy { priv mj: u64 = 0, priv tail_nj: u64 = 0 }
+
+priv fn integrate(mut e: Energy, mw: u64, us: u64) {
+    let tail = e.tail_nj + mw * (us % 1000000)
+    e.mj += mw * (us / 1000000) + tail / 1000000
+    e.tail_nj = tail % 1000000
+}
+
+priv fn joules(e: Energy) -> f64 {
+    e.mj.to_f64() / 1000.0 + e.tail_nj.to_f64() / 1000000000.0
+}
+
+@derive(std.Json)
+priv struct Window {
+    priv from_us: u64
+    priv to_us: u64
+    priv budget_mw: u64
+    priv slots: u64
+    priv peak_active: u64 = 0
+    priv peak_paused: u64 = 0
+    priv peak_queue: u64 = 0
+    priv queue_at_end: u64 = 0
+    priv energy_j: f64 = 0.0
+}
+
+priv struct Meter {
+    priv now: u64 = 0
+    priv busy_us: u64 = 0
+    priv reserved_token_us: f64 = 0.0
+    priv energy: Energy = Energy {}
+    priv period: Energy = Energy {}
+    priv windows: Vec<Window> = []
+}
+
+priv fn open_window(mut m: Meter, p: Profile, gpus: u64, limit: Limit) {
+    let n = m.windows.len()
+    if n > 0 {
+        m.windows[n - 1].energy_j = joules(m.period)
+        m.period = Energy {}
+    }
+    m.windows.push(Window {
+        from_us: limit.at, to_us: limit.at, budget_mw: limit.mw, slots: slots(p, gpus, limit.mw),
+    })
+}
+
+priv fn tick(mut m: Meter, p: Profile, gpus: u64, until: u64, active: u64, paused: u64, queued: u64, reserved: u64) {
+    let i = m.windows.len() - 1
+    let mw = power(p, gpus, active)
+    assert mw <= m.windows[i].budget_mw
+    let dt = until - m.now
+    integrate(mut m.energy, mw, dt)
+    integrate(mut m.period, mw, dt)
+    m.busy_us += dt * active
+    m.reserved_token_us += reserved.to_f64() * dt.to_f64()
+    m.windows[i].to_us = until
+    m.windows[i].peak_active = std.num.max(m.windows[i].peak_active, active)
+    m.windows[i].peak_paused = std.num.max(m.windows[i].peak_paused, paused)
+    m.windows[i].peak_queue = std.num.max(m.windows[i].peak_queue, queued)
+    m.windows[i].queue_at_end = queued
+    m.now = until
+}
+
+// The comparison has one observation horizon. Finishing earlier still costs idle power.
+priv fn align_horizon(mut m: Meter, p: Profile, gpus: u64, limits: [Limit], horizon: u64) {
+    while m.windows.len() < limits.len() && limits[m.windows.len()].at < horizon {
+        let limit = limits[m.windows.len()]
+        tick(mut m, p, gpus, limit.at, 0, 0, 0, 0)
+        open_window(mut m, p, gpus, limit)
+    }
+    if m.now < horizon { tick(mut m, p, gpus, horizon, 0, 0, 0, 0) }
+    let last = m.windows.len() - 1
+    m.windows[last].energy_j = joules(m.period)
+}

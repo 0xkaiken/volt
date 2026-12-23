@@ -1,0 +1,72 @@
+namespace volt
+
+@derive(Copy, cli.Value, std.Json)
+priv enum Workload {
+    @std.Json(rename_all: "kebab-case") Normal,
+    Burst,
+    Mixed,
+}
+
+// Separate random streams keep arrivals and request metadata independent of output draws.
+priv fn generate(kind: Workload, count: u64, seed: u64, gap_us: u64) -> Traffic {
+    let meta = std.rand.seeded(seed)
+    let lengths = std.rand.seeded(seed ^ 0x9e3779b97f4a7c15)
+    let tickets: Vec<Ticket> = Vec.with_capacity(count)
+    let outputs: Vec<u64> = Vec.with_capacity(count)
+    let at: u64 = 0
+    for i in 0..count {
+        let peak = kind is .Burst && i >= count / 3 && i < count * 2 / 3
+        if i > 0 {
+            let gap = meta.below(gap_us * 2 + 1)
+            at += if peak { gap / 8 } else { gap }
+        }
+        let long = kind is .Mixed && meta.below(4) == 0
+        let prompt: u64 = if long { 512 + meta.below(1537) } else { 32 + meta.below(321) }
+        let limit: u64 = if long { 512 } else { 128 }
+        let slo: u64 = if long { 3000000 + meta.below(3000001) } else { 600000 + meta.below(900001) }
+        tickets.push(Ticket { arrival: at, prompt, limit, deadline: at + slo })
+        outputs.push(if long { 96 + lengths.below(289) } else { 16 + lengths.below(81) })
+    }
+    Traffic { tickets, outputs }
+}
+
+priv const TRACE_HEADER: str = "arrival_us,input_tokens,output_tokens,max_new_tokens,slo_us"
+
+priv fn decimal(s: str, line: u64) -> u64 fails { Invalid } {
+    let value = std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Invalid { message: "line $line: expected unsigned decimal integer" },
+    }
+    value
+}
+
+priv fn read_trace(text: str) -> Traffic fails { Invalid } {
+    let rows = text.lines()
+    if rows.len() < 2 || rows[0] != TRACE_HEADER {
+        fail Invalid { message: "trace: expected $TRACE_HEADER and at least one request" }
+    }
+    let n = rows.len() - 1
+    if n > MAX_REQUESTS { fail Invalid { message: "trace: more than $MAX_REQUESTS requests" } }
+    let tickets: Vec<Ticket> = Vec.with_capacity(n)
+    let outputs: Vec<u64> = Vec.with_capacity(n)
+    let prior: u64 = 0
+    for i in 1..rows.len() {
+        let line = i + 1
+        let f = rows[i].split(",")
+        if f.len() != 5 { fail Invalid { message: "trace line $line: expected five columns" } }
+        let arrival = decimal(f[0], line)?
+        let prompt = decimal(f[1], line)?
+        let observed = decimal(f[2], line)?
+        let limit = decimal(f[3], line)?
+        let slo = decimal(f[4], line)?
+        if arrival < prior || arrival > MAX_TIME || slo == 0 || slo > MAX_TIME {
+            fail Invalid { message: "trace line $line: invalid time, SLO or arrival order" }
+        }
+        if prompt == 0 || prompt > MAX_TOKENS || observed == 0 || observed > limit || limit > MAX_TOKENS {
+            fail Invalid { message: "trace line $line: invalid token counts or output exceeds max_new_tokens" }
+        }
+        prior = arrival
+        tickets.push(Ticket { arrival, prompt, limit, deadline: arrival + slo })
+        outputs.push(observed)
+    }
+    Traffic { tickets, outputs }
+}

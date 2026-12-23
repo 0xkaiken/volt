@@ -1,0 +1,13 @@
+{
+  "vram_mib": 6141,
+  "model_mib": 5365,
+  "kv_bytes": 24208,
+  "context": 16384,
+  "batch": 1,
+  "load_us": 30390000,
+  "prefill_us": 19763,
+  "decode_us": 69252,
+  "batch_permille": 0,
+  "idle_mw": 17700,
+  "active_mw": 29610
+}

@@ -1,0 +1,65 @@
+namespace volt
+
+test "FIFO packs the first GPU; least-loaded distributes simultaneous admissions" {
+    let work = rows("0,1,1,2,20000\n0,1,1,2,20000")?
+    let p = Profile { batch: 2, ..hand() }
+    let cfg = Settings { gpus: 2, details: true }
+    let limits = [Limit { at: 0, mw: 100000 }]
+    let fifo = simulate(cfg, p, work, limits)?
+    let spread = simulate(Settings { policy: .LeastLoaded, ..cfg }, p, work, limits)?
+    assert fifo.details[0].gpu == fifo.details[1].gpu && fifo.totals.loads == 1
+    assert spread.details[0].gpu != spread.details[1].gpu && spread.totals.loads == 2
+    assert fifo.meter.busy_us < spread.meter.busy_us
+}
+
+test "earliest absolute deadline overtakes FIFO while equal deadlines preserve order" {
+    let work = rows("0,1,1,2,30000\n0,1,1,2,6000\n0,1,1,2,6000")?
+    let fifo = simulate(single(), hand(), work, full())?
+    let edf = simulate(Settings { policy: .DeadlineAware, ..single() }, hand(), work, full())?
+    assert fifo.details[0].id == 0 && fifo.totals.met == 1
+    assert edf.details[0].id == 1 && edf.details[1].id == 2 && edf.totals.met == 2
+}
+
+test "energy policy batches slack work but opens a second GPU for a tight SLO" {
+    let p = Profile { batch: 2, load_us: 0, ..hand() }
+    let cfg = Settings { gpus: 2, policy: .EnergyAware, details: true, coalesce_us: 1000 }
+    let limits = [Limit { at: 0, mw: 100000 }]
+    let relaxed = rows("0,1,1,2,30000\n500,1,1,2,30000")?
+    let tight = rows("0,1,1,2,5500\n0,1,1,2,5500")?
+    let a = simulate(cfg, p, relaxed, limits)?
+    let b = simulate(cfg, p, tight, limits)?
+    assert a.totals.batches == 1 && a.details[0].start_us == .Some(500)
+    assert b.totals.batches == 2 && b.totals.met == 2 && b.details[0].start_us == .Some(0)
+}
+
+test "changing hidden output lengths cannot affect admission or first token" {
+    let a = rows("0,1,1,3,30000\n0,1,3,3,25000")?
+    let b = rows("0,1,3,3,30000\n0,1,1,3,25000")?
+    let p = Profile { batch: 2, ..hand() }
+    let cfg = Settings { gpus: 2, details: true }
+    let policies: Vec<Policy> = [.Fifo, .LeastLoaded, .DeadlineAware, .EnergyAware]
+    let limits = [Limit { at: 0, mw: 100000 }]
+    for policy in policies {
+        let x = simulate(Settings { policy, ..cfg }, p, a, limits)?
+        let y = simulate(Settings { policy, ..cfg }, p, b, limits)?
+        for r in x.details {
+            let j: u64 = if r.id == y.details[0].id { 0 } else { 1 }
+            assert r.gpu == y.details[j].gpu && r.start_us == y.details[j].start_us
+            assert r.first_us == y.details[j].first_us && r.end_us != y.details[j].end_us
+        }
+    }
+}
+
+test "same seed replays the entire result for every traffic mix" (seed: u64) {
+    let kinds: Vec<Workload> = [.Normal, .Burst, .Mixed]
+    for kind in kinds {
+        let a = generate(kind, 16, seed, 5000)
+        let b = generate(kind, 16, seed, 5000)
+        assert a == b
+        let cfg = Settings { policy: .EnergyAware, gpus: 2, details: true }
+        let limits = [Limit { at: 0, mw: 700000 }]
+        let x = simulate(cfg, synthetic(), a, limits)?
+        let y = simulate(cfg, synthetic(), b, limits)?
+        assert x.details == y.details && x.meter.energy == y.meter.energy && x.totals.p95 == y.totals.p95
+    }
+}

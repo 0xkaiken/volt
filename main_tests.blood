@@ -1,0 +1,33 @@
+namespace volt
+
+test "CLI replays files across four policies on one common horizon" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("hand.json", std.json.encode(hand()))?
+        std.sys.write_text("work.csv", "$TRACE_HEADER\n0,1,1,1,10000\n")?
+        std.sys.write_text("power.csv", "at_us,budget_mw\n0,10000\n1000,50000\n")?
+        let args = cli.parse<Options>([
+            "--gpus", "1", "--profile", "hand.json", "--power", "power.csv", "--trace", "work.csv",
+            "--horizon-us", "10000", "--details", "--control",
+        ])?
+        let result = experiment(args)?
+        assert result.runs.len() == 4 && result.offered == 1 && result.seed.is_none()
+        for run in result.runs {
+            assert run.completed == 1 && run.slo_met == 1 && run.requests[0].start_us == .Some(1000)
+            assert run.energy_j == 0.34 && run.drained_us == 7000
+            assert run.control is .Some(c) && c.slower == 1 && c.newly_late == 0
+            assert run.requests[0].full_power_end_us == .Some(6000)
+            assert run.windows[0].peak_queue == 1 && run.windows[1].to_us == 10000
+        }
+    }
+}
+
+test "CLI refuses a conflicting trace, zero GPUs and an invalid profile" {
+    assert (try cli.parse<Options>(["--trace", "a.csv", "--requests", "1"])).is_err()
+    provide { std.sys.MemFs } {
+        let zero = cli.parse<Options>(["--gpus", "0"])?
+        assert (try experiment(zero)).is_err()
+        std.sys.write_text("bad.json", "{}")?
+        let bad = cli.parse<Options>(["--profile", "bad.json"])?
+        assert (try experiment(bad)).is_err()
+    }
+}

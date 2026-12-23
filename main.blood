@@ -1,0 +1,127 @@
+namespace volt
+
+@derive(cli.Command)
+@cli.Command(name: "volt", about: "Replay one LLM workload under a GPU power budget. Writes one JSON experiment.")
+priv struct Options {
+    @cli.Command(help: "One policy, or omit to compare all four")
+    priv scheduler: Option<Policy>
+    @cli.Command(default: "64", help: "Number of identical GPUs, 1..1024")
+    priv gpus: u64
+    @cli.Command(help: "GPU profile JSON, otherwise the synthetic profile")
+    priv profile: Option<str>
+    @cli.Command(help: "CSV: at_us,budget_mw. Default: full power")
+    priv power: Option<str>
+    @cli.Command(help: "Request CSV instead of generated traffic")
+    priv trace: Option<str>
+    @cli.Command(default: "normal", conflicts: "trace", help: "Synthetic arrival and token mix")
+    priv workload: Workload
+    @cli.Command(default: "10000", conflicts: "trace", help: "Synthetic request count, 1..10000000")
+    priv requests: u64
+    @cli.Command(default: "42", conflicts: "trace", help: "Synthetic workload seed")
+    priv seed: u64
+    @cli.Command(default: "5000", conflicts: "trace", help: "Mean interarrival time in us outside a burst")
+    priv gap_us: u64
+    @cli.Command(default: "8000", help: "Max energy-aware batch wait in us, 0 disables")
+    priv coalesce_us: u64
+    @cli.Command(default: "0", help: "Minimum common measurement horizon in us, including idle time")
+    priv horizon_us: u64
+    @cli.Command(help: "Include per-request outcomes and GPU assignments")
+    priv details: bool
+    @cli.Command(help: "Pair each request with its full-power replay, requires --power")
+    priv control: bool
+}
+
+@derive(std.Json)
+priv struct Experiment {
+    priv gpus: u64
+    priv profile: Profile
+    priv workload: Option<Workload>
+    priv seed: Option<u64>
+    priv gap_us: Option<u64>
+    priv coalesce_us: u64
+    priv offered: u64
+    priv horizon_us: u64
+    priv runs: Vec<Report>
+    priv comparisons: Vec<Comparison>
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Invalid { message: "could not read $path" },
+        std.Malformed { .. } => fail Invalid { message: "$path is not UTF-8" },
+    }
+}
+
+priv fn experiment(args: Options) -> Experiment needs { std.sys.Fs } fails { Invalid } {
+    if args.gpus == 0 || args.gpus > 1024 || args.horizon_us > MAX_TIME || args.coalesce_us > MAX_TIME {
+        fail Invalid { message: "expected 1..1024 GPUs and times no larger than $MAX_TIME us" }
+    }
+    if args.control && args.power.is_none() {
+        fail Invalid { message: "--control needs a --power schedule" }
+    }
+    let p = if args.profile is .Some(path) {
+        let raw = file_text(path)?
+        std.json.decode<Profile>(raw) catch {
+            std.json.Bad { field, expected, .. } => fail Invalid { message: "invalid profile $path: ${field ?? "JSON"}, expected $expected" },
+        }
+    } else { synthetic() }
+    validate_profile(p)?
+    let limits: Vec<Limit> = if args.power is .Some(path) {
+        read_limits(file_text(path)?)?
+    } else { [Limit { at: 0, mw: p.active_mw * args.gpus }] }
+    let work = if args.trace is .Some(path) {
+        read_trace(file_text(path)?)?
+    } else {
+        if args.requests == 0 || args.requests > MAX_REQUESTS || args.gap_us > MAX_TIME / (2 * args.requests) {
+            fail Invalid { message: "invalid synthetic request count or interarrival time" }
+        }
+        generate(args.workload, args.requests, args.seed, args.gap_us)
+    }
+    let policies: Vec<Policy> = if args.scheduler is .Some(policy) {
+        [policy]
+    } else { [.Fifo, .LeastLoaded, .DeadlineAware, .EnergyAware] }
+    let samples: Vec<Sample> = []
+    let horizon = args.horizon_us
+    for policy in policies {
+        let cfg = Settings {
+            policy, gpus: args.gpus, coalesce_us: args.coalesce_us, details: args.details, paired: args.control,
+        }
+        let sample = simulate(cfg, p, work, limits)?
+        if args.control {
+            let full = [Limit { at: 0, mw: args.gpus * p.active_mw }]
+            let baseline = simulate(Settings { details: false, ..cfg }, p, work, full)?
+            pair_requests(mut sample, baseline, work.tickets)
+        }
+        horizon = std.num.max(horizon, sample.meter.now)
+        samples.push(move sample)
+    }
+    let runs: Vec<Report> = []
+    for sample in move samples { runs.push(report(move sample, p, args.gpus, limits, horizon)) }
+    let comparisons = compare(runs)
+    Experiment {
+        gpus: args.gpus, profile: p, offered: work.tickets.len(), horizon_us: horizon, runs, comparisons,
+        coalesce_us: args.coalesce_us,
+        workload: if args.trace.is_some() { .None } else { .Some(args.workload) },
+        seed: if args.trace.is_some() { .None } else { .Some(args.seed) },
+        gap_us: if args.trace.is_some() { .None } else { .Some(args.gap_us) },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = cli.parse<Options>(std.os.args())?
+            let result = experiment(args)?
+            std.sys.Stdio.write_out(std.json.encode(result))?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } catch {
+            Invalid { message } => {
+                std.sys.Stdio.eprintln("volt: $message")
+                2
+            },
+            std.sys.IoError { .. } => 1,
+            usage => cli.report(usage),
+        }
+    }
+}

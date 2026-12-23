@@ -1,0 +1,128 @@
+namespace volt
+
+// One homogeneous pool, one model. Units are integer us, mW, bytes and MiB.
+@derive(std.Json)
+priv struct Profile {
+    priv vram_mib: u64
+    priv model_mib: u64
+    priv kv_bytes: u64
+    priv context: u64
+    priv batch: u64
+    priv load_us: u64
+    priv prefill_us: u64
+    priv decode_us: u64
+    priv batch_permille: u64
+    priv idle_mw: u64
+    priv active_mw: u64
+}
+
+priv fn synthetic() -> Profile {
+    Profile {
+        vram_mib: 24576, model_mib: 16384, kv_bytes: 131072, context: 32768,
+        batch: 8, load_us: 300000, prefill_us: 80, decode_us: 4000,
+        batch_permille: 120, idle_mw: 50000, active_mw: 350000,
+    }
+}
+
+priv struct Invalid { priv message: str }
+
+// These bounds keep a batch's duration, absolute timestamps and integrated mJ in u64.
+priv const MAX_TIME: u64 = 1_000_000_000_000_000
+priv const MAX_TOKENS: u64 = 1_048_576
+priv const MAX_REQUESTS: u64 = 10_000_000
+
+priv fn kv_capacity(p: Profile) -> u64 {
+    (p.vram_mib - p.model_mib) * 1048576 / p.kv_bytes
+}
+
+priv fn validate_profile(p: Profile) fails { Invalid } {
+    if p.vram_mib > 1048576 || p.model_mib == 0 || p.model_mib >= p.vram_mib ||
+        p.kv_bytes == 0 || kv_capacity(p) == 0 {
+        fail Invalid { message: "profile: invalid VRAM, model size or KV bytes per token" }
+    }
+    if p.context == 0 || p.context > MAX_TOKENS || p.batch == 0 || p.batch > 128 || p.batch_permille > 1000 {
+        fail Invalid { message: "profile: context 1..1048576, batch 1..128, batch_permille 0..1000" }
+    }
+    if p.prefill_us == 0 || p.prefill_us > 1000000 || p.decode_us == 0 || p.decode_us > 1000000 || p.load_us > 3600000000 {
+        fail Invalid { message: "profile: per-token time must be 1..1000000 us, load at most one hour" }
+    }
+    if p.idle_mw >= p.active_mw || p.active_mw > 1000000 {
+        fail Invalid { message: "profile: require idle_mw < active_mw <= 1000000" }
+    }
+}
+
+priv fn decode_step(p: Profile, width: u64) -> u64 {
+    p.decode_us + (p.decode_us * p.batch_permille * (width - 1) + 999) / 1000
+}
+
+// A scheduler is given only a Ticket. The engine holds the observed lengths separately.
+@derive(Copy, Eq)
+priv struct Ticket {
+    priv arrival: u64
+    priv prompt: u64
+    priv limit: u64
+    priv deadline: u64
+}
+
+@derive(Eq)
+priv struct Traffic {
+    priv tickets: Vec<Ticket> = []
+    priv outputs: Vec<u64> = []
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Life { New, Queued, Running, Completed, Rejected, Cancelled }
+
+@derive(Copy, Eq, Hash)
+priv enum Action { Enqueue, Start, Finish, Refuse, Cancel }
+
+priv fn transition(state: Life, action: Action) -> Option<Life> {
+    match (state, action) {
+        (.New, .Enqueue) => .Some(.Queued),
+        (.Queued, .Start) => .Some(.Running),
+        (.Running, .Finish) => .Some(.Completed),
+        (.New, .Refuse) | (.Queued, .Refuse) => .Some(.Rejected),
+        (.Running, .Cancel) => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+priv fn change(mut lives: Vec<Life>, id: u64, action: Action) {
+    let next = transition(lives[id], action)
+    assert next.is_some()
+    lives[id] = next ?? lives[id]
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Idle, Loading, Prefill, Decode }
+
+priv struct Gpu {
+    priv stage: Stage = .Idle
+    priv warm: bool = false
+    priv assigned: u64 = 0
+    priv ids: Vec<u64> = []
+    priv prompts: u64 = 0
+    priv reserved: u64 = 0
+    priv start: u64 = 0
+    priv first: u64 = 0
+    priv produced: u64 = 0
+    priv target: u64 = 0
+    priv due: u64 = 0
+    // A paused GPU retains its batch and KV cache, but draws only idle power.
+    priv remaining: u64 = 0
+    priv paused_at: u64 = 0
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Event {
+    priv at: u64
+    priv id: u64
+}
+
+priv fn next_time(events: std.BinaryHeap<std.Reverse<Event>>) -> u64 {
+    if events.peek_view() is .Some(e) { e.value.at } else { std.u64.MAX }
+}
+
+priv fn schedule(mut events: std.BinaryHeap<std.Reverse<Event>>, at: u64, id: u64) {
+    events.push(std.Reverse.new(Event { at, id }))
+}

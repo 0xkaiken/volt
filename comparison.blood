@@ -1,0 +1,85 @@
+namespace volt
+
+@derive(std.Json)
+priv struct Impact {
+    priv full_power_slo_met: u64
+    priv full_power_p95_us: Option<u64>
+    priv compared: u64 = 0
+    priv slower: u64 = 0
+    priv faster: u64 = 0
+    priv newly_late: u64 = 0
+    priv newly_on_time: u64 = 0
+    priv lost: u64 = 0
+}
+
+// Finish order can change. Compare by arrival ID, never by percentile or by
+// the difference of two aggregate counts. Lost work isn't a latency sample.
+priv fn pair_requests(mut observed: Sample, baseline: Sample, tickets: Vec<Ticket>) {
+    let effect = Impact { full_power_slo_met: baseline.totals.met, full_power_p95_us: baseline.totals.p95 }
+    for id in 0..tickets.len() {
+        let before = baseline.ends[id]
+        let after = observed.ends[id]
+        if before == 0 { continue }
+        if after == 0 {
+            effect.lost += 1
+            continue
+        }
+        effect.compared += 1
+        if after > before { effect.slower += 1 }
+        if after < before { effect.faster += 1 }
+        let deadline = tickets[id].deadline
+        if before <= deadline && after > deadline { effect.newly_late += 1 }
+        if before > deadline && after <= deadline { effect.newly_on_time += 1 }
+    }
+    for row in mut observed.details {
+        let before = baseline.ends[row.id]
+        if before > 0 { row.full_power_end_us = .Some(before) }
+    }
+    observed.ends = []
+    observed.control = .Some(effect)
+}
+
+@derive(Copy, std.Json)
+priv struct Comparison {
+    priv baseline: Policy
+    priv energy_saved_j: f64
+    priv energy_saved_pct: Option<f64>
+    priv comparable: bool
+    priv slo_preserved: bool
+    priv latency_preserved: bool
+    priv energy_aware_wins: bool
+}
+
+priv fn no_slower(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x <= y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn against(candidate: Report, baseline: Report) -> Comparison {
+    // Capacity depends only on the shared profile and tickets. Power loss can
+    // change the served population; don't reward it as an energy improvement.
+    let comparable = baseline.completed > 0 && candidate.completed == baseline.completed &&
+        candidate.cancelled + baseline.cancelled + candidate.rejected_power + baseline.rejected_power == 0
+    let slo = comparable && candidate.slo_met >= baseline.slo_met
+    let latency = comparable && (candidate.p95_latency_us ?? 0) <= (baseline.p95_latency_us ?? 0) &&
+        no_slower(candidate.mean_ttft_us, baseline.mean_ttft_us) && no_slower(candidate.mean_tpot_us, baseline.mean_tpot_us)
+    let saved = baseline.energy_j - candidate.energy_j
+    Comparison {
+        baseline: baseline.scheduler, energy_saved_j: saved, energy_saved_pct: ratio(100.0 * saved, baseline.energy_j),
+        comparable, slo_preserved: slo, latency_preserved: latency, energy_aware_wins: slo && latency && saved > 0.0,
+    }
+}
+
+priv fn compare(runs: Vec<Report>) -> Vec<Comparison> {
+    let comparisons: Vec<Comparison> = []
+    for candidate in runs {
+        if !(candidate.scheduler is .EnergyAware) { continue }
+        for baseline in runs {
+            if !(baseline.scheduler is .EnergyAware) { comparisons.push(against(candidate, baseline)) }
+        }
+    }
+    comparisons
+}

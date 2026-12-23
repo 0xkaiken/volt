@@ -1,0 +1,167 @@
+namespace volt
+
+priv struct Pool {
+    priv devices: Vec<Gpu>
+    priv events: std.BinaryHeap<std.Reverse<Event>>
+    priv paused: Vec<u64> = []
+    priv reserved: u64 = 0
+}
+
+priv fn start_batch(mut g: Gpu, mut totals: Totals, p: Profile, o: Offer, now: u64) {
+    assert g.stage is .Idle && g.ids.len() == o.width && o.width <= p.batch
+    assert o.reserved <= kv_capacity(p)
+    g.start = now
+    g.first = 0
+    g.paused_at = 0
+    g.produced = 0
+    g.prompts = o.prompts
+    g.reserved = o.reserved
+    g.assigned += o.width
+    totals.peak_reserved = std.num.max(totals.peak_reserved, o.reserved)
+    totals.batches += 1
+    if !g.warm { totals.loads += 1 }
+    if !g.warm && p.load_us > 0 {
+        g.stage = .Loading
+        g.due = now + p.load_us
+    } else {
+        g.warm = true
+        g.stage = .Prefill
+        g.due = now + p.prefill_us * g.prompts
+    }
+}
+
+// In a static batch, each live lane produces one token per step. Jump to the
+// first token or next lane exit. Integrate the KV staircase without token events.
+priv fn decode_span(mut totals: Totals, g: Gpu, p: Profile, us: u64) {
+    let n = g.ids.len()
+    let step = decode_step(p, n)
+    let count = us / step
+    let base = g.prompts + n * g.produced
+    totals.kv_token_us += base.to_f64() * us.to_f64()
+    if count > 0 {
+        let extra = step.to_f64() * (count - 1).to_f64() / 2.0 + (us % step).to_f64()
+        totals.kv_token_us += (n * count).to_f64() * extra
+        totals.tokens += n * count
+    }
+}
+
+priv fn advance_gpu(mut g: Gpu, mut b: Book, p: Profile, work: Traffic, gpu: u64, now: u64) {
+    assert g.due == now && g.remaining == 0
+    match g.stage {
+        .Loading => {
+            g.warm = true
+            g.stage = .Prefill
+            g.due = now + p.prefill_us * g.prompts
+        },
+        .Prefill => {
+            g.stage = .Decode
+            g.target = 1
+            g.due = now + decode_step(p, g.ids.len())
+        },
+        .Decode => {
+            let duration = (g.target - g.produced) * decode_step(p, g.ids.len())
+            decode_span(mut b.totals, g, p, duration)
+            g.produced = g.target
+            if g.produced == 1 { g.first = now }
+            let keep: u64 = 0
+            let next = std.u64.MAX
+            for i in 0..g.ids.len() {
+                let id = g.ids[i]
+                if work.outputs[id] == g.produced {
+                    let t = work.tickets[id]
+                    settle(mut b, id, t, gpu, g, now, false)
+                    g.prompts -= t.prompt
+                    g.reserved -= t.prompt + t.limit
+                } else {
+                    g.ids[keep] = id
+                    keep += 1
+                    next = std.num.min(next, work.outputs[id])
+                }
+            }
+            g.ids.truncate(keep)
+            if keep == 0 {
+                assert g.reserved == 0 && g.prompts == 0
+                g.stage = .Idle
+            } else {
+                g.target = next
+                g.due = now + (next - g.produced) * decode_step(p, keep)
+            }
+        },
+        .Idle => assert false,
+    }
+}
+
+priv fn process_events(mut pool: Pool, mut b: Book, p: Profile, work: Traffic, now: u64) {
+    while next_time(pool.events) == now {
+        let .Some(e) = pool.events.pop() else { break }
+        let gpu = e.value.id
+        let before = pool.devices[gpu].reserved
+        advance_gpu(mut pool.devices[gpu], mut b, p, work, gpu, now)
+        pool.reserved -= before - pool.devices[gpu].reserved
+        if !(pool.devices[gpu].stage is .Idle) {
+            let due = pool.devices[gpu].due
+            schedule(mut pool.events, due, gpu)
+        }
+    }
+}
+
+// At a hard cut retain the lowest active GPU IDs, preserving partial phase work
+// on the others. Rebuild the bounded event heap only when a cut preempts work.
+priv fn throttle(mut pool: Pool, mut totals: Totals, allowed: u64, now: u64) {
+    if pool.events.len() <= allowed { return }
+    let excess = pool.events.len() - allowed
+    pool.events.clear()
+    let i = pool.devices.len()
+    while i > 0 {
+        i -= 1
+        if pool.devices[i].stage is .Idle || pool.devices[i].remaining > 0 { continue }
+        let due = pool.devices[i].due
+        if excess > 0 {
+            if pool.devices[i].paused_at == 0 { totals.interrupted += pool.devices[i].ids.len() }
+            pool.devices[i].paused_at = now
+            pool.devices[i].remaining = due - now
+            pool.paused.push(i)
+            excess -= 1
+        } else {
+            schedule(mut pool.events, due, i)
+        }
+    }
+}
+
+priv fn elapsed_decode(g: Gpu, p: Profile) -> u64 {
+    (g.target - g.produced) * decode_step(p, g.ids.len()) - g.remaining
+}
+
+priv fn resume(mut pool: Pool, mut totals: Totals, p: Profile, allowed: u64, now: u64) {
+    while pool.events.len() < allowed && !pool.paused.is_empty() {
+        let gpu = pool.paused.pop() ?? std.u64.MAX
+        if pool.devices[gpu].stage is .Decode {
+            let n = pool.devices[gpu].ids.len()
+            let extra = elapsed_decode(pool.devices[gpu], p) / decode_step(p, n)
+            let held = pool.devices[gpu].prompts + n * (pool.devices[gpu].produced + extra)
+            totals.kv_token_us += held.to_f64() * (now - pool.devices[gpu].paused_at).to_f64()
+        }
+        let due = now + pool.devices[gpu].remaining
+        pool.devices[gpu].due = due
+        pool.devices[gpu].remaining = 0
+        schedule(mut pool.events, due, gpu)
+    }
+}
+
+// Permanent zero headroom is terminal, unlike a temporary outage. Count work
+// already generated; never mark a partially served request as a completion.
+priv fn cancel_paused(mut pool: Pool, mut b: Book, p: Profile, work: Traffic, now: u64) {
+    for gpu in pool.paused {
+        let g: view Gpu = pool.devices[gpu]
+        if g.stage is .Decode {
+            let elapsed = elapsed_decode(g, p)
+            decode_span(mut b.totals, g, p, elapsed)
+            let n = g.ids.len()
+            let held = g.prompts + n * (g.produced + elapsed / decode_step(p, n))
+            b.totals.kv_token_us += held.to_f64() * (now - g.paused_at).to_f64()
+        }
+        for id in g.ids { settle(mut b, id, work.tickets[id], gpu, g, now, true) }
+    }
+    pool.paused.clear()
+    pool.reserved = 0
+}

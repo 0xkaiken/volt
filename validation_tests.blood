@@ -1,0 +1,125 @@
+namespace volt
+
+test "VRAM, unique settlement, conservation and power caps" (seed: u64, mut tape: std.Tape) {
+    let gpus = 1 + tape.pick(4)
+    let p = Profile { batch: 1 + tape.pick(4), context: 16, load_us: tape.pick(5001), ..hand() }
+    let policies: Vec<Policy> = [.Fifo, .LeastLoaded, .DeadlineAware, .EnergyAware]
+    let cfg = Settings { gpus, policy: policies[seed % 4], details: true, coalesce_us: tape.pick(2001) }
+    let n = 1 + tape.pick(18)
+    let work = Traffic {}
+    let t: u64 = 0
+    for _ in 0..n {
+        let prompt = 1 + tape.pick(7)
+        let limit = 1 + tape.pick(6)
+        t += tape.pick(2001)
+        work.tickets.push(Ticket { arrival: t, prompt, limit, deadline: t + 1 + tape.pick(20000) })
+        work.outputs.push(1 + tape.pick(limit))
+    }
+    let cut = 1 + tape.pick(8000)
+    let limits = [
+        Limit { at: 0, mw: p.active_mw * gpus },
+        Limit { at: cut, mw: p.idle_mw * gpus + tape.pick(gpus) * (p.active_mw - p.idle_mw) },
+        Limit { at: cut + 1 + tape.pick(12000), mw: p.active_mw * gpus },
+    ]
+    let result = simulate(cfg, p, work, limits)?
+    let seen: Set<u64> = []
+    let tokens: u64 = 0
+    let completed: u64 = 0
+    for row in result.details {
+        let inserted = seen.insert(row.id)
+        assert inserted && row.id < n
+        let ticket = work.tickets[row.id]
+        if ticket.prompt + ticket.limit > 8 {
+            assert row.outcome is .Capacity && row.gpu.is_none()
+        } else {
+            assert row.outcome is .Met | .Late
+            assert (row.outcome is .Met) == (row.end_us <= ticket.deadline)
+            assert row.start_us.is_some() && row.first_us.is_some()
+            assert (row.start_us ?? 0) >= ticket.arrival && (row.first_us ?? 0) <= row.end_us
+            tokens += work.outputs[row.id]
+            completed += 1
+        }
+    }
+    assert seen.len() == n && result.totals.tokens == tokens
+    assert completed == result.totals.met + result.totals.late
+    assert result.totals.peak_reserved * p.kv_bytes + p.model_mib * 1048576 <= p.vram_mib * 1048576
+    assert result.totals.kv_token_us <= result.meter.reserved_token_us
+    for w in result.meter.windows {
+        assert power(p, gpus, w.peak_active) <= w.budget_mw
+    }
+    let expected = gpus * p.idle_mw * result.meter.now + (p.active_mw - p.idle_mw) * result.meter.busy_us
+    assert result.meter.energy.mj * 1000000 + result.meter.energy.tail_nj == expected
+}
+
+// Exhaustive, finite projection: two requests, one GPU, one on/off power gate.
+// The model uses the same request transitions and headroom calculation as the engine.
+@derive(Copy, Eq, Hash)
+priv struct Tiny {
+    priv a: Life = .New
+    priv b: Life = .New
+    priv on: bool = true
+    priv completions: u64 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Move { Switch, Apply(bool, Action) }
+
+@derive(Copy)
+priv struct Model {}
+
+priv fn tiny_step(s: Tiny, action: Move) -> Option<Tiny> {
+    match action {
+        .Switch => .Some(Tiny { on: !s.on, ..s }),
+        .Apply(second, op) => {
+            let old = if second { s.b } else { s.a }
+            let other = if second { s.a } else { s.b }
+            let budget: u64 = if s.on { 50000 } else { 10000 }
+            if op is .Start && (other is .Running || slots(hand(), 1, budget) == 0) { return .None }
+            let life = transition(old, op)?
+            let done = s.completions + if op is .Finish { 1 } else { 0 }
+            if second { .Some(Tiny { b: life, completions: done, ..s }) }
+            else { .Some(Tiny { a: life, completions: done, ..s }) }
+        },
+    }
+}
+
+impl verify.Model<Tiny, Move> for Model {
+    fn init(_m: Self, mut out: Vec<Tiny>) { out.push(Tiny {}) }
+    fn actions(_m: Self, s: Tiny, mut out: Vec<Move>) {
+        out.push(.Switch)
+        let ops: Vec<Action> = [.Enqueue, .Start, .Finish, .Refuse, .Cancel]
+        for op in ops {
+            for second in [false, true] {
+                let action = Move.Apply(second, op)
+                if tiny_step(s, action).is_some() { out.push(action) }
+            }
+        }
+    }
+    fn step(_m: Self, s: Tiny, a: Move) -> Option<Tiny> { tiny_step(s, a) }
+    fn check(_m: Self, s: Tiny, mut broken: Vec<verify.FailureId>) {
+        let a: u64 = if s.a is .Completed { 1 } else { 0 }
+        let b: u64 = if s.b is .Completed { 1 } else { 0 }
+        if s.completions != a + b || (s.a is .Running && s.b is .Running) {
+            broken.push(verify.FailureId.invariant("admission", .Custom("double service")))
+        }
+    }
+}
+
+impl verify.Named<Move> for Model {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a {
+            .Switch => "switch",
+            .Apply(_, op) => match op {
+                .Enqueue => "enqueue", .Start => "start", .Finish => "finish",
+                .Refuse => "refuse", .Cancel => "cancel",
+            },
+        }
+    }
+}
+
+test "all reachable two-request states preserve completion and GPU exclusivity" {
+    let spec = verify.spec<Model, Tiny, Move>(Model {})
+    let space = spec.explore(.{ name: "admission", max_states: .Some(100), deadlock: true })
+    // 6 x 6 state pairs minus double-running, each reachable with the gate on or off.
+    assert space.is_exhausted() && space.states_len() == 70
+}

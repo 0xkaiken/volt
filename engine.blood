@@ -1,0 +1,123 @@
+namespace volt
+
+priv struct Pending {
+    priv queue: std.BinaryHeap<std.Reverse<Event>> = std.BinaryHeap.new()
+    priv wake: u64 = std.u64.MAX
+    priv offers: Vec<Offer> = []
+}
+
+priv fn enqueue(mut waiting: Pending, mut b: Book, tickets: Vec<Ticket>, p: Profile, policy: Policy, now: u64) {
+    let capacity = std.num.min(p.context, kv_capacity(p))
+    while b.lives.len() < tickets.len() && tickets[b.lives.len()].arrival == now {
+        let id = b.lives.len()
+        let t = tickets[id]
+        b.lives.push(.New)
+        if t.prompt + t.limit > capacity {
+            refuse(mut b, id, t, now, .Capacity)
+        } else {
+            change(mut b.lives, id, .Enqueue)
+            schedule(mut waiting.queue, priority(policy, t), id)
+        }
+    }
+}
+
+priv fn dispatch(mut waiting: Pending, mut pool: Pool, mut b: Book, cfg: Settings, p: Profile, tickets: Vec<Ticket>, allowed: u64, now: u64) {
+    let armed = waiting.wake
+    waiting.wake = std.u64.MAX
+    if pool.events.len() >= allowed { return }
+    let .Some(head) = waiting.queue.peek_cloned() else { return }
+    let wake = wake_time(cfg, p, tickets[head.value.id], waiting.queue.len(), now, armed)
+    if wake > now {
+        waiting.wake = wake
+        return
+    }
+    waiting.offers.clear()
+    for gpu in 0..pool.devices.len() {
+        if pool.devices[gpu].stage is .Idle {
+            waiting.offers.push(Offer { gpu, warm: pool.devices[gpu].warm, assigned: pool.devices[gpu].assigned })
+        }
+    }
+    let open = allowed - pool.events.len()
+    while waiting.queue.peek_cloned() is .Some(e) {
+        let id = e.value.id
+        let t = tickets[id]
+        let .Some(i) = choose(cfg.policy, p, waiting.offers, t, open, now) else { break }
+        let _ = waiting.queue.pop()
+        let o = waiting.offers[i]
+        if o.width == 0 { open -= 1 }
+        waiting.offers[i] = extend(o, t)
+        change(mut b.lives, id, .Start)
+        if now > t.arrival { b.totals.waited += 1 }
+        pool.devices[o.gpu].ids.push(id)
+    }
+    for o in waiting.offers {
+        if o.width == 0 { continue }
+        start_batch(mut pool.devices[o.gpu], mut b.totals, p, o, now)
+        pool.reserved += o.reserved
+        let due = pool.devices[o.gpu].due
+        schedule(mut pool.events, due, o.gpu)
+    }
+}
+
+priv fn simulate(cfg: Settings, p: Profile, work: Traffic, limits: [Limit]) -> Sample fails { Invalid } {
+    for cap in limits {
+        if cap.mw < cfg.gpus * p.idle_mw {
+            fail Invalid { message: "budget at ${cap.at} us is below the unavoidable idle draw of ${cfg.gpus * p.idle_mw} mW" }
+        }
+    }
+    let n = work.tickets.len()
+    // A completion timestamp is strictly positive. Zero denotes no completion in a paired run.
+    let ends: Vec<u64> = if cfg.paired { [0u64 for _ in 0..n] } else { [] }
+    let b = Book { track: cfg.details, lives: Vec.with_capacity(n), latencies: Vec.with_capacity(n), ends }
+    let pool = Pool { devices: Vec.with_capacity(cfg.gpus), events: std.BinaryHeap.with_capacity(cfg.gpus) }
+    for _ in 0..cfg.gpus { pool.devices.push(Gpu {}) }
+    let waiting = Pending {}
+    let meter = Meter {}
+    open_window(mut meter, p, cfg.gpus, limits[0])
+    let allowed = meter.windows[0].slots
+    let cap_idx: u64 = 1
+    // Sorted arrival and power streams merge with the GPU event heap and optional
+    // batch timer. No wall clock, polling or look-ahead in scheduling decisions.
+    while b.lives.len() < n || !waiting.queue.is_empty() || !pool.events.is_empty() || !pool.paused.is_empty() {
+        let now = std.num.min(next_time(pool.events), waiting.wake)
+        if b.lives.len() < n { now = std.num.min(now, work.tickets[b.lives.len()].arrival) }
+        if cap_idx < limits.len() { now = std.num.min(now, limits[cap_idx].at) }
+        if now > MAX_TIME { fail Invalid { message: "simulation exceeds the supported time horizon" } }
+        tick(mut meter, p, cfg.gpus, now, pool.events.len(), pool.paused.len(), waiting.queue.len(), pool.reserved)
+        // [previous, now) runs under the old cap. Finish that work first, then
+        // apply the new cap, resume suspended work and finally admit arrivals.
+        process_events(mut pool, mut b, p, work, now)
+        if cap_idx < limits.len() && limits[cap_idx].at == now {
+            open_window(mut meter, p, cfg.gpus, limits[cap_idx])
+            allowed = meter.windows[cap_idx].slots
+            cap_idx += 1
+            throttle(mut pool, mut b.totals, allowed, now)
+        }
+        resume(mut pool, mut b.totals, p, allowed, now)
+        enqueue(mut waiting, mut b, work.tickets, p, cfg.policy, now)
+        if allowed == 0 && cap_idx == limits.len() {
+            cancel_paused(mut pool, mut b, p, work, now)
+            while waiting.queue.pop() is .Some(e) {
+                let id = e.value.id
+                refuse(mut b, id, work.tickets[id], now, .NoPower)
+            }
+            waiting.wake = std.u64.MAX
+        } else {
+            dispatch(mut waiting, mut pool, mut b, cfg, p, work.tickets, allowed, now)
+        }
+    }
+    assert pool.reserved == 0
+    summarize(cfg.policy, move meter, move b)
+}
+
+pub fn bench_burst(mut b: std.perf.Bencher) -> u64 {
+    let p = synthetic()
+    let work = generate(.Burst, 1000, 42, 5000)
+    let limits = [Limit { at: 0, mw: 22400000 }, Limit { at: 1500000, mw: 11200000 }]
+    let checksum: u64 = 0
+    while b.step() {
+        let sample = try simulate(Settings { policy: .EnergyAware }, p, work, limits)
+        if sample is .Ok(s) { checksum = checksum.wrapping_add(s.meter.energy.mj) } else { assert false }
+    }
+    checksum
+}

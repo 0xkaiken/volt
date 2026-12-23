@@ -1,0 +1,6 @@
+Package {
+    name: "volt"
+    entry: "volt.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    toolchain: "0.0.20"
+}

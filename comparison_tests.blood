@@ -1,0 +1,36 @@
+namespace volt
+
+test "paired replay separates slower completion, new SLO miss and loss" {
+    let p = Profile { load_us: 0, ..hand() }
+    let work = rows("0,1,1,1,5000\n0,1,1,1,7000\n10000,1,1,1,5000\n10000,8,1,1,5000")?
+    let limits = read_limits("at_us,budget_mw\n0,10000\n2000,50000\n9000,10000")?
+    let cfg = Settings { paired: true, ..single() }
+    let s = simulate(cfg, p, work, limits)?
+    let base = simulate(cfg, p, work, full())?
+    pair_requests(mut s, base, work.tickets)
+    assert s.control is .Some(effect) && effect.compared == 2 && effect.slower == 2 && effect.faster == 0
+    assert s.control is .Some(effect) && effect.full_power_slo_met == 3 && effect.newly_late == 1 && effect.lost == 1
+    let expected: Vec<Option<u64>> = [.Some(3000), .Some(6000), .Some(13000), .None]
+    for row in s.details { assert row.full_power_end_us == expected[row.id] }
+}
+
+test "lower energy with slower TTFT is not an equal-service win" {
+    let p = Profile { load_us: 0, batch: 2, ..hand() }
+    let limits = [Limit { at: 0, mw: 100000 }]
+    let work = rows("0,1,1,2,30000\n500,1,1,2,30000")?
+    let base = simulate(Settings { gpus: 2 }, p, work, limits)?
+    let candidate = simulate(Settings { gpus: 2, policy: .EnergyAware }, p, work, limits)?
+    let b = report(move base, p, 2, limits, 20000)
+    let a = report(move candidate, p, 2, limits, 20000)
+    let c = against(a, b)
+    assert c.energy_saved_j > 0.0 && c.slo_preserved && !c.latency_preserved && !c.energy_aware_wins
+}
+
+test "avoiding a cold load can save energy without hurting service" {
+    let limits = [Limit { at: 0, mw: 100000 }]
+    let work = rows("0,1,1,2,30000\n10000,1,1,2,30000")?
+    let a = simulate(Settings { gpus: 2, policy: .EnergyAware }, hand(), work, limits)?
+    let b = simulate(Settings { gpus: 2, policy: .LeastLoaded }, hand(), work, limits)?
+    let c = against(report(move a, hand(), 2, limits, 20000), report(move b, hand(), 2, limits, 20000))
+    assert c.energy_aware_wins && c.comparable && c.energy_saved_j > 0.0
+}

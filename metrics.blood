@@ -1,0 +1,181 @@
+namespace volt
+
+@derive(Copy, Eq, std.Json)
+priv enum Outcome {
+    @std.Json(rename_all: "kebab-case") Met,
+    Late,
+    Capacity,
+    NoPower,
+    Cancelled,
+}
+
+@derive(Eq, std.Json)
+priv struct Detail {
+    priv id: u64
+    priv outcome: Outcome
+    priv deadline_us: u64
+    priv input_tokens: u64
+    priv max_new_tokens: u64
+    priv full_power_end_us: Option<u64> = .None
+    priv gpu: Option<u64> = .None
+    priv arrival_us: u64
+    priv start_us: Option<u64> = .None
+    priv first_us: Option<u64> = .None
+    priv end_us: u64
+    priv interrupted: bool = false
+}
+
+priv struct Totals {
+    priv met: u64 = 0
+    priv late: u64 = 0
+    priv capacity: u64 = 0
+    priv no_power: u64 = 0
+    priv cancelled: u64 = 0
+    priv waited: u64 = 0
+    priv interrupted: u64 = 0
+    priv loads: u64 = 0
+    priv batches: u64 = 0
+    priv tokens: u64 = 0
+    priv peak_reserved: u64 = 0
+    priv kv_token_us: f64 = 0.0
+    priv ttft_sum: f64 = 0.0
+    priv tpot_sum: f64 = 0.0
+    priv tpot_count: u64 = 0
+    priv p95: Option<u64> = .None
+}
+
+priv struct Book {
+    priv track: bool
+    priv lives: Vec<Life>
+    priv latencies: Vec<u64>
+    priv ends: Vec<u64>
+    priv details: Vec<Detail> = []
+    priv totals: Totals = Totals {}
+}
+
+priv fn refuse(mut b: Book, id: u64, t: Ticket, now: u64, reason: Outcome) {
+    change(mut b.lives, id, .Refuse)
+    if reason is .Capacity { b.totals.capacity += 1 } else { b.totals.no_power += 1 }
+    if b.track {
+        b.details.push(Detail {
+            id, outcome: reason, arrival_us: t.arrival, end_us: now, deadline_us: t.deadline,
+            input_tokens: t.prompt, max_new_tokens: t.limit,
+        })
+    }
+}
+
+priv fn settle(mut b: Book, id: u64, t: Ticket, gpu: u64, g: Gpu, now: u64, cancelled: bool) {
+    let outcome: Outcome = if cancelled {
+        change(mut b.lives, id, .Cancel)
+        b.totals.cancelled += 1
+        .Cancelled
+    } else {
+        change(mut b.lives, id, .Finish)
+        if !b.ends.is_empty() { b.ends[id] = now }
+        b.latencies.push(now - t.arrival)
+        b.totals.ttft_sum += (g.first - t.arrival).to_f64()
+        if g.produced > 1 {
+            b.totals.tpot_count += 1
+            b.totals.tpot_sum += (now - g.first).to_f64() / (g.produced - 1).to_f64()
+        }
+        if now <= t.deadline {
+            b.totals.met += 1
+            .Met
+        } else {
+            b.totals.late += 1
+            .Late
+        }
+    }
+    if b.track {
+        b.details.push(Detail {
+            id, outcome, gpu: .Some(gpu), arrival_us: t.arrival, start_us: .Some(g.start),
+            deadline_us: t.deadline, input_tokens: t.prompt, max_new_tokens: t.limit,
+            first_us: if g.first == 0 { .None } else { .Some(g.first) },
+            end_us: now, interrupted: g.paused_at != 0,
+        })
+    }
+}
+
+// Keep the latency vector only until the nearest-rank P95 is known.
+priv struct Sample {
+    priv policy: Policy
+    priv meter: Meter
+    priv totals: Totals
+    priv details: Vec<Detail>
+    priv ends: Vec<u64>
+    priv control: Option<Impact> = .None
+}
+
+priv fn summarize(policy: Policy, move meter: Meter, move b: Book) -> Sample {
+    let Book { totals, details, latencies, lives, ends, .. } = move b
+    let n = latencies.len()
+    assert n == totals.met + totals.late
+    assert n + totals.capacity + totals.no_power + totals.cancelled == lives.len()
+    if n > 0 {
+        latencies.sort()
+        totals.p95 = .Some(latencies[(95 * n - 1) / 100])
+    }
+    Sample { policy, meter, totals, details, ends }
+}
+
+@derive(std.Json)
+priv struct Report {
+    priv scheduler: Policy
+    priv drained_us: u64
+    priv completed: u64
+    priv slo_met: u64
+    priv slo_violations: u64
+    priv rejected_capacity: u64
+    priv rejected_power: u64
+    priv cancelled: u64
+    priv waited: u64
+    priv interrupted: u64
+    priv peak_queue: u64
+    priv batches: u64
+    priv model_loads: u64
+    priv output_tokens: u64
+    priv mean_ttft_us: Option<f64>
+    priv mean_tpot_us: Option<f64>
+    priv p95_latency_us: Option<u64>
+    priv tokens_per_s: Option<f64>
+    priv requests_per_s: Option<f64>
+    priv gpu_utilization: Option<f64>
+    priv kv_occupancy: Option<f64>
+    priv kv_reserved: Option<f64>
+    priv peak_gpu_reserved_tokens: u64
+    priv energy_j: f64
+    priv joules_per_slo: Option<f64>
+    priv control: Option<Impact>
+    priv windows: Vec<Window>
+    priv requests: Vec<Detail>
+}
+
+priv fn ratio(n: f64, d: f64) -> Option<f64> {
+    if d == 0.0 { .None } else { .Some(n / d) }
+}
+
+priv fn report(move s: Sample, p: Profile, gpus: u64, limits: [Limit], horizon: u64) -> Report {
+    let Sample { policy, meter, totals, details, control, .. } = move s
+    let drained_us = meter.now
+    align_horizon(mut meter, p, gpus, limits, horizon)
+    let energy_j = joules(meter.energy)
+    let completed = totals.met + totals.late
+    let seconds = horizon.to_f64() / 1000000.0
+    let gpu_us = gpus.to_f64() * horizon.to_f64()
+    let token_us = gpu_us * kv_capacity(p).to_f64()
+    let peak_queue: u64 = 0
+    for w in meter.windows { peak_queue = std.num.max(peak_queue, w.peak_queue) }
+    let Meter { busy_us, reserved_token_us, windows, .. } = move meter
+    Report {
+        scheduler: policy, drained_us, completed, slo_met: totals.met, slo_violations: totals.late,
+        rejected_capacity: totals.capacity, rejected_power: totals.no_power, cancelled: totals.cancelled,
+        waited: totals.waited, interrupted: totals.interrupted, peak_queue,
+        batches: totals.batches, model_loads: totals.loads, output_tokens: totals.tokens,
+        mean_ttft_us: ratio(totals.ttft_sum, completed.to_f64()),
+        mean_tpot_us: ratio(totals.tpot_sum, totals.tpot_count.to_f64()), p95_latency_us: totals.p95,
+        tokens_per_s: ratio(totals.tokens.to_f64(), seconds), requests_per_s: ratio(completed.to_f64(), seconds),
+        gpu_utilization: ratio(busy_us.to_f64(), gpu_us), kv_occupancy: ratio(totals.kv_token_us, token_us),
+        kv_reserved: ratio(reserved_token_us, token_us), peak_gpu_reserved_tokens: totals.peak_reserved,
+        energy_j, joules_per_slo: ratio(energy_j, totals.met.to_f64()), control, windows, requests: details,
+    }
+}
