@@ -1,0 +1,64 @@
+namespace volt
+
+@derive(std.Json)
+priv struct Group {
+    priv batching: Batching
+    priv runs: Vec<Report>
+    priv comparisons: Vec<Comparison>
+}
+
+@derive(std.Json)
+priv struct Study {
+    priv gpus: u64
+    priv profile: Profile
+    priv workload: Option<Workload>
+    priv seed: Option<u64>
+    priv gap_us: Option<u64>
+    priv coalesce_us: u64
+    priv offered: u64
+    priv horizon_us: u64
+    priv groups: Vec<Group>
+}
+
+// Flatten the one implicit group for clients of the original JSON protocol.
+priv fn original(move study: Study) -> Experiment fails { Invalid } {
+    let Study { gpus, profile, workload, seed, gap_us, coalesce_us, offered, horizon_us, groups } = move study
+    let group = groups.pop() catch { NotFound { .. } => fail Invalid { message: "missing baseline group" } }
+    let Group { runs, comparisons, .. } = move group
+    Experiment { gpus, profile, workload, seed, gap_us, coalesce_us, offered, horizon_us, runs, comparisons }
+}
+
+priv struct Arm { priv mode: Batching, priv samples: Vec<Sample> }
+
+// All cells share the exact same realized trace, but no device or queue state.
+// Set the horizon across the entire matrix before computing rates or energy.
+priv fn replay(cfg: Settings, p: Profile, work: Traffic, limits: [Limit], policies: [Policy], modes: [Batching], minimum: u64) -> (u64, Vec<Group>) fails { Invalid } {
+    let arms: Vec<Arm> = []
+    let horizon = minimum
+    let count = std.num.max(modes.len(), 1)
+    for i in 0..count {
+        let mode: Batching = if modes.len() == 0 { .Legacy } else { modes[i] }
+        let samples: Vec<Sample> = Vec.with_capacity(policies.len())
+        for policy in policies {
+            let cell = Settings { policy, batching: mode, ..cfg }
+            let sample = simulate(cell, p, work, limits)?
+            if cfg.paired {
+                let full = [Limit { at: 0, mw: cfg.gpus * p.active_mw }]
+                let baseline = simulate(Settings { details: false, ..cell }, p, work, full)?
+                pair_requests(mut sample, baseline, work.tickets)
+            }
+            horizon = std.num.max(horizon, sample.meter.now)
+            samples.push(move sample)
+        }
+        arms.push(Arm { mode, samples })
+    }
+    let groups: Vec<Group> = Vec.with_capacity(count)
+    for arm in move arms {
+        let Arm { mode, samples } = move arm
+        let runs: Vec<Report> = Vec.with_capacity(policies.len())
+        for sample in move samples { runs.push(report(move sample, p, cfg.gpus, limits, horizon)) }
+        let comparisons = compare(runs)
+        groups.push(Group { batching: mode, runs, comparisons })
+    }
+    (horizon, groups)
+}

@@ -4,7 +4,11 @@ test "VRAM, unique settlement, conservation and power caps" (seed: u64, mut tape
     let gpus = 1 + tape.pick(4)
     let p = Profile { batch: 1 + tape.pick(4), context: 16, load_us: tape.pick(5001), ..hand() }
     let policies: Vec<Policy> = [.Fifo, .LeastLoaded, .DeadlineAware, .EnergyAware]
-    let cfg = Settings { gpus, policy: policies[seed % 4], details: true, coalesce_us: tape.pick(2001) }
+    let modes: Vec<Batching> = [.Legacy, .Single, .Greedy, .Window, .PolicyNow, .PolicyWindow]
+    let cfg = Settings {
+        gpus, policy: policies[seed % 4], batching: modes[(seed / 4) % modes.len()],
+        details: true, coalesce_us: tape.pick(2001),
+    }
     let n = 1 + tape.pick(18)
     let work = Traffic {}
     let t: u64 = 0

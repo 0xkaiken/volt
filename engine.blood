@@ -38,10 +38,12 @@ priv fn dispatch(mut waiting: Pending, mut pool: Pool, mut b: Book, cfg: Setting
         }
     }
     let open = allowed - pool.events.len()
+    let current: Option<u64> = .None
     while waiting.queue.peek_cloned() is .Some(e) {
         let id = e.value.id
         let t = tickets[id]
-        let .Some(i) = choose(cfg.policy, p, waiting.offers, t, open, now) else { break }
+        let .Some(i) = choose(cfg, p, waiting.offers, t, open, now, current) else { break }
+        current = .Some(i)
         let _ = waiting.queue.pop()
         let o = waiting.offers[i]
         if o.width == 0 { open -= 1 }

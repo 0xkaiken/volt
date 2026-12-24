@@ -3,8 +3,12 @@ namespace volt
 @derive(cli.Command)
 @cli.Command(name: "volt", about: "Replay one LLM workload under a GPU power budget. Writes one JSON experiment.")
 priv struct Options {
+    @cli.Command(help: "Run the fixed benchmark alone from the repo root. Write .data/contrasts.csv and raw CSV to stdout.")
+    priv study: bool
     @cli.Command(help: "One policy, or omit to compare all four")
     priv scheduler: Option<Policy>
+    @cli.Command(help: "Repeat for a matched experiment. Omit for original policy-specific batching and JSON.")
+    priv batching: Vec<Batching>
     @cli.Command(default: "64", help: "Number of identical GPUs, 1..1024")
     priv gpus: u64
     @cli.Command(help: "GPU profile JSON, otherwise the synthetic profile")
@@ -21,7 +25,7 @@ priv struct Options {
     priv seed: u64
     @cli.Command(default: "5000", conflicts: "trace", help: "Mean interarrival time in us outside a burst")
     priv gap_us: u64
-    @cli.Command(default: "8000", help: "Max energy-aware batch wait in us, 0 disables")
+    @cli.Command(default: "8000", help: "Max wait in us for window modes or legacy energy-aware, 0 disables")
     priv coalesce_us: u64
     @cli.Command(default: "0", help: "Minimum common measurement horizon in us, including idle time")
     priv horizon_us: u64
@@ -52,7 +56,14 @@ priv fn file_text(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
     }
 }
 
-priv fn experiment(args: Options) -> Experiment needs { std.sys.Fs } fails { Invalid } {
+priv fn experiment(args: Options) -> Study needs { std.sys.Fs } fails { Invalid } {
+    for i in 0..args.batching.len() {
+        for j in 0..i {
+            if args.batching[i] == args.batching[j] {
+                fail Invalid { message: "duplicate --batching mode" }
+            }
+        }
+    }
     if args.gpus == 0 || args.gpus > 1024 || args.horizon_us > MAX_TIME || args.coalesce_us > MAX_TIME {
         fail Invalid { message: "expected 1..1024 GPUs and times no larger than $MAX_TIME us" }
     }
@@ -80,26 +91,10 @@ priv fn experiment(args: Options) -> Experiment needs { std.sys.Fs } fails { Inv
     let policies: Vec<Policy> = if args.scheduler is .Some(policy) {
         [policy]
     } else { [.Fifo, .LeastLoaded, .DeadlineAware, .EnergyAware] }
-    let samples: Vec<Sample> = []
-    let horizon = args.horizon_us
-    for policy in policies {
-        let cfg = Settings {
-            policy, gpus: args.gpus, coalesce_us: args.coalesce_us, details: args.details, paired: args.control,
-        }
-        let sample = simulate(cfg, p, work, limits)?
-        if args.control {
-            let full = [Limit { at: 0, mw: args.gpus * p.active_mw }]
-            let baseline = simulate(Settings { details: false, ..cfg }, p, work, full)?
-            pair_requests(mut sample, baseline, work.tickets)
-        }
-        horizon = std.num.max(horizon, sample.meter.now)
-        samples.push(move sample)
-    }
-    let runs: Vec<Report> = []
-    for sample in move samples { runs.push(report(move sample, p, args.gpus, limits, horizon)) }
-    let comparisons = compare(runs)
-    Experiment {
-        gpus: args.gpus, profile: p, offered: work.tickets.len(), horizon_us: horizon, runs, comparisons,
+    let cfg = Settings { gpus: args.gpus, coalesce_us: args.coalesce_us, details: args.details, paired: args.control }
+    let (horizon, groups) = replay(cfg, p, work, limits, policies, args.batching, args.horizon_us)?
+    Study {
+        gpus: args.gpus, profile: p, offered: work.tickets.len(), horizon_us: horizon, groups,
         coalesce_us: args.coalesce_us,
         workload: if args.trace.is_some() { .None } else { .Some(args.workload) },
         seed: if args.trace.is_some() { .None } else { .Some(args.seed) },
@@ -110,9 +105,20 @@ priv fn experiment(args: Options) -> Experiment needs { std.sys.Fs } fails { Inv
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
-            let args = cli.parse<Options>(std.os.args())?
+            let argv = std.os.args()
+            let args = cli.parse<Options>(argv)?
+            if args.study {
+                if argv.len() != 1 { fail Invalid { message: "--study takes no other options" } }
+                std.sys.Fs.make_dir_all(".data")?
+                sweep(".data/contrasts.csv")?
+                return 0
+            }
             let result = experiment(args)?
-            std.sys.Stdio.write_out(std.json.encode(result))?
+            if args.batching.is_empty() {
+                std.sys.Stdio.write_out(std.json.encode(original(move result)?))?
+            } else {
+                std.sys.Stdio.write_out(std.json.encode(result))?
+            }
             std.sys.Stdio.write_out("\n")?
             0
         } catch {

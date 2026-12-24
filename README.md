@@ -2,7 +2,9 @@
 
 **Energy-aware her yükte aynı hizmet kalitesini korumadı.** 64 sanal GPU ve 10.000 istekle, üç rakibini birden karma trafikte 30 seed'in 18'inde geçti. Normal ve ani trafikte daha az enerji tüketti, ancak gecikme koşulunu hiçbir seed'de karşılamadı. Sonuçlar simülasyona ait, veri merkezinden ölçülmüş enerji değil.
 
-## Deney raporu
+İlk deneyde yalnızca energy-aware yeni istekleri biriktirmek için bekliyordu. [Kontrollü deneyde](#scheduler-ve-batching-etkilerini-ayırmak) aynı kuralı dört politikaya da uyguladık. Aynı paketleme kuralıyla energy-aware ile deadline-aware arasında ölçülebilir fark kalmadı.
+
+## İlk deney raporu
 
 Her politikaya aynı istekler ve güç sınırları verildi. Her karşılaştırmada gözlem aralığı sıfırdan son politika kuyruğunu boşaltana kadar sürdü. Erken bitiren GPU'lar kalan sürede boşta güç çekti. `comparisons[].energy_aware_wins` şu koşulların **hepsini** gerektirir:
 
@@ -47,6 +49,86 @@ Her satır 0'dan 29'a kadar aynı 30 seed'i kullanır. 42 numaralı ayrıntılı
 Ani artışta seed 42 ile energy-aware, FIFO'ya göre %19,71 daha az enerji harcadı ama 62 ek SLO ihlali üretti. P95 7.172,301 ms'den 7.242,812 ms'ye çıktı. Energy-aware kuyruğu 2.662 isteğe ulaştı. Kesinti olmasaydı zamanında bitecek 2.123 istek geç kaldı.
 
 **Tasarrufun kaynağı:** Energy-aware tek başına en çok 8 ms istek biriktirebilir. Seed 42'de `--coalesce-us 0` ile bu beklemeyi kapatınca FIFO'ya göre enerji farkı her üç yükte de mutlak %0,04'ün altında kaldı. Bu, tasarrufu yalnızca GPU seçim puanına bağlamamak için önemli. Bu deneyde batching kuralı politikanın parçası.
+
+## Scheduler ve batching etkilerini ayırmak
+
+### Deney düzeni
+
+Her seed için aynı gelişleri, istekleri, gerçek çıktı uzunluklarını ve SLO'ları bir kez ürettik. Her hücre soğuk GPU'larla, boş kuyrukla başladı. Scheduler yalnızca giriş uzunluğunu, beyan edilen sınırı ve zaman bilgilerini gördü. `sweep.blood` içindeki tarama 30 seed (0–29) × 3 trafik türü × 3 güç çizelgesi × 6 batching kuralı × 4 scheduler = **6.480 koşum** içerir. Her koşumda 64 sentetik GPU, 5.000 µs temel geliş aralığı ve 10.000 istek var. Hepsi tamamlandı. Aynı trafik ve seed için çıktı token sayısı değişmedi.
+
+- `full`: sürekli 22,4 kW. `half`: ilk deneydeki gibi 15–25 s arasında 11,2 kW. `split`: 12,5–17,5 ve 22,5–27,5 s arasında 11,2 kW. İki kesinti senaryosunun toplam kısıtlı süresi, zaman merkezi ve izin verilen maksimum enerjisi aynı. Gerçek tüketim farklı olabilir.
+- Bütün hücreler 90 s üzerinden ölçüldü. En geç biten koşum 78,444 s sürdü. Her hücrede 288 kJ boşta güç tabanı var. İlk raporda süre seed'e göre değiştiğinden yüzdeleri doğrudan karşılaştırmayın. Aynı seed'deki mutlak joule farkları boşta süre eklenince değişmez.
+- `single` her isteği ayrı başlatır. `greedy` yalnızca hazır istekleri paketler. `window` aynı paketleme kuralıyla en çok 8 ms biriktirir. Bu üç kuralda scheduler sırayı ve yeni batch için boş GPU'yu seçer. `greedy` ve `window` sıradaki isteği en son açılan batch'e ekler. Dizi veya KV sınırına gelince yeni GPU gerekir. Başlamış batch'e ekleme yapılmaz.
+- `policy-now` ve `policy-window` özgün GPU puanını ve paketlemeyi korur, beklemeyi sırasıyla herkes için kapatır ve açar. `legacy` ilk rapordaki birleşik karardır. Bekleme açıkken `--coalesce-us` üst sınırdır. Kuyruk batch boyuna ulaştığında veya sıranın başındaki işin tahmini boş zamanı bittiğinde bekleme sona erer. `--coalesce-us 0` tek istekli çalışma anlamına gelmez.
+- Sonuçlar eşleşmiş 30 farkın **aritmetik ortalaması**. Tasarruf her seed için `100 × (referans − aday) / referans`, süre ve SLO farkları `aday − referans`. SLO farkı 10.000 istekte zamanında biten ek istek sayısıdır. Başarı, ilk rapordaki bütün koşulların **aynı seed'de** karşılanmasıdır. Aşağıdaki P95 farkları havuzlanmış isteklerden hesaplanmadı.
+
+### Kuyrukta hazır istekleri paketlemek ile beklemek farklı kararlar
+
+Tek kesintide `single` yerine `greedy` kullanmak 360 eşleşmenin tamamında enerji tasarrufu sağladı. FIFO'da normal, ani ve karma trafikte sırasıyla %6,76, %25,75 ve %30,00 tasarruf oldu. P95 sırasıyla 3,82, 8,62 ve 20,98 saniye azaldı. Ancak aynı sırayla TPOT 0,288, 1,467 ve 1,431 ms uzadı. Modelde eşzamanlı her ek dizi decode adımını %12 uzatır. Hiçbir politika bu geçişte tüm kalite koşullarını birlikte sağlayamadı.
+
+Aşağıda **scheduler sabit**, karşılaştırma `window` ile `greedy` arasında. Tek kesinti, energy-aware. Süreler ms. J/SLO her seed'in toplam enerjisinin zamanında biten istek sayısına oranıdır.
+
+| Trafik | İstek/batch | Tasarruf | J/SLO | Δ TTFT | Δ TPOT | Δ P95 | Δ SLO | Başarı |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Normal | 1,15 → 2,35 | %22,23 | 94,61 → 73,56 | +24,26 | +0,453 | +14,13 | +2,2 | 0/30 |
+| Ani artış | 1,92 → 3,60 | %15,28 | 143,76 → 121,99 | +19,49 | +0,257 | +17,43 | −8,8 | 0/30 |
+| Karma | 2,52 → 3,05 | %2,53 | 126,68 → 122,37 | −11,01 | −0,081 | −73,89 | +82,1 | 16/30 |
+
+Bekleme her üç çizelgede ve dört politikada da enerjiyi düşürdü. Bu, düşük enerji ile eşit kalitenin birlikte sağlandığı anlamına gelmiyor. Normal ve ani trafikte tek kesintide yukarıdaki 60 eşleşmenin hepsinde TPOT uzadı. 8 ms sınırı yalnızca istek biriktirme içindir. Paylaşılan prefill ve kuyruk süreleri nedeniyle TTFT artışı 8 ms'yi geçebilir. Karma trafikte tasarruf %1,99–3,28 arasındaydı. P95 10 seed'de, TTFT 8 seed'de kötüleşti ve 9 seed'de daha az istek zamanında bitti. Bu kümeler örtüşüyor.
+
+### Scheduler tek başına ne değiştiriyor?
+
+Tek kesintide **`window` sabit**, referans FIFO. Süreler ms.
+
+| Trafik | Aday | Tasarruf | Δ TTFT | Δ P95 | Δ SLO | Başarı |
+|---|---|---:|---:|---:|---:|---:|
+| Normal | Least-loaded | −%0,058 | +0,13 | +0,78 | +1,4 | 0/30 |
+| Normal | Deadline-aware veya energy-aware | %0,031 | −0,05 | +0,23 | +1,9 | 5/30 |
+| Ani artış | Least-loaded | −%0,015 | −3,58 | −13,43 | +5,5 | 4/30 |
+| Ani artış | Deadline-aware veya energy-aware | %0,018 | −0,62 | +63,38 | −45,9 | 0/30 |
+| Karma | Least-loaded | < %0,001 ek tüketim | −0,62 | −3,30 | +1,5 | 3/30 |
+| Karma | Deadline-aware veya energy-aware | %0,332 | −419,53 | −1.332,81 | +1.502,6 | 30/30 |
+
+**Enerji puanının tek başına üstün olduğu hipotezi desteklenmedi.** `single`, `greedy` ve `window` altında deadline-aware ile energy-aware 810 eşleşmenin hepsinde aynı ölçümleri verdi. İkisi de mutlak deadline sırasını kullanıyor. Özdeş boş GPU'lar arasında ikisi de yükleme maliyeti düşük olanı seçer. Enerji puanı ancak açık batch'leri de seçebildiğinde farklı kararlar verebilir. `policy-now` ile karma trafikte energy-aware, deadline-aware'dan ortalama 44,5 J **fazla** tüketti ve 0/30 başarı elde etti. `policy-window` ile %2,10 tasarruf ve 16/30 başarı gördük. Bu ikinci karşılaştırmada scheduler paketlemeyi de değiştiriyor.
+
+`single` ile aynı trafik ve seed'de tüm politikaların ve güç çizelgelerinin enerjileri eşitti. Bütün GPU'lar bir kez yüklendi, aynı miktarda seri iş yaptı ve duraklatma sırasında yalnızca boşta güç çekti. Buna rağmen karma yükte tek kesintide deadline sırası FIFO'ya göre P95'i 430 ms azalttı ve ortalama 894 ek isteği zamanında bitirdi.
+
+İlk deneydeki karma yük farkını iki adıma bölebiliriz. FIFO `policy-now` → energy-aware `policy-now` ile **0,266 kJ**, ardından energy-aware `policy-window` ile **28,308 kJ** ek tasarruf var. Bu sırayla toplam 28,574 kJ farkın %99,07'si bekleme adımında oluşuyor. Sıra önemli. Ortak paketlemede `greedy` → `window` tasarrufu FIFO'da 25,492 kJ, energy-aware'da 28,864 kJ. Aradaki 3,372 kJ fark iki kararın etkileşimi. Tasarrufun sabit bir oranını her durumda tek bir karara atfedemeyiz.
+
+### Aynı süreli kesintiler aynı sonucu vermedi
+
+Ani trafikte energy-aware ve `window` sabitken:
+
+| Güç | Ortalama tepe kuyruk | P95, ms | SLO içinde | J/SLO |
+|---|---:|---:|---:|---:|
+| Tam | 1.582 | 2.298 | 7.298 | 91,47 |
+| Tek kesinti | 2.635 | 7.122 | 5.222 | 121,99 |
+| İki kesinti | 1.911 | 2.699 | 6.587 | 98,82 |
+
+Tek kesinti tam güce göre %4,59 daha az enerji tüketti ama zamanında biten istek başına maliyet arttı. Kesintiyi bölmek tek kesintiye göre %2,12 daha fazla enerji harcarken P95'i 4,42 s düşürdü. İki kısa kesinti arasında tam güç geri geldiği için trafik artışıyla örtüşme değişti. Bu sonuç her kesintiyi bölmenin yararlı olacağını göstermez. Normal trafikte aynı değişiklik P95'i 0,39 ms uzattı. Karma trafikte `window` ile `greedy` karşılaştırmasının başarı sayısı tam güçte 30/30, iki kısıtlı çizelgede de 16/30 oldu.
+
+Bunlar sentetik, homojen bir havuzun sonuçları. Güç modeli batch genişliğine göre aktif watt değerini değiştirmiyor. Kazanç, aktif GPU süresinden geliyor. 30 seed üretilen trafiklerin değişkenliğini gösterir, gerçek donanımın belirsizliğini ölçmez.
+
+### Kontrollü deneyi tekrarlama
+
+```sh
+make baseline    # 654e52f sürümünden 90 JSON satırının SHA-256 özetiyle karşılaştırır
+make study       # .data/study.csv ve .data/contrasts.csv
+sha256sum .data/study.csv .data/contrasts.csv
+
+# Özel deney: altı kuraldan istediklerinizi tekrarlanan --batching ile seçin.
+bin/volt --workload mixed --seed 10 --horizon-us 90000000 --power scenarios/split.csv \
+  --batching single --batching greedy --batching window --control
+```
+
+`study.csv` her koşumu ayrı verir. `contrasts.csv` 540 karşılaştırmayı içerir. `vs` hangi tek alanın referans değerine döndüğünü gösterir: scheduler, batching veya güç. `legacy` birleşik referanstır. `cheaper` yalnızca enerjisi azalan, `wins` ayrıca kaliteyi koruyan seed sayısıdır. Blood 0.0.20 ile WSL2'de elde edilen SHA-256 özetleri:
+
+```text
+f46dfe62a8bce7dcc4df0aa229dfa5514f75d785a08accd8458965a1892ea088  .data/study.csv
+a4ca9ec2ae986569327cf82165761f0eb4c18576a987a28a9f4eb4b6655bff36  .data/contrasts.csv
+```
+
+`--batching` olmadan eski JSON biçimi ve kararlar korunur. Seçim yapıldığında JSON'da `groups[].batching`, `groups[].runs` ve `groups[].comparisons` bulunur. Tüm gruplar aynı iş yükünü ve ortak ölçüm süresini kullanır. `--control` seçilen kuralla tam güçte tekrar oynatır. `--study` yalnızca sabit tarama içindir, başka seçenek kabul etmez.
 
 ### Çalışma süresi ve bellek
 
@@ -109,7 +191,7 @@ done > .data/seed-sweep.jsonl
 
 Tek GPU örneğinde 1 ms boşta, 12 ms aktif süre vardır. `10 W × 0,001 s + 50 W × 0,012 s = 0,61 J`. İki istek 10 ve 13 ms'de biter. Ortalama TTFT 9 ms, TPOT 2 ms, P95 11 ms, bir istek SLO içindedir. Kapasite örneğinde dört isteğin biri reddedilir.
 
-23 Blood testi ve 256 seed'lik ek özellik taraması geçti. `verify` iki istek, tek GPU ve açık/kapalı güç kapısının 70 erişilebilir durumunu taradı. Bu küçük modelin denetimidir, tüm simülatörün ispatı değildir. Aynı seed ile ani trafik deneyinin ayrıntılı JSON çıktısı iki çalıştırmada bayt düzeyinde aynıydı.
+27 Blood testi ve 256 seed'lik ek özellik taraması geçti. `verify` iki istek, tek GPU ve açık/kapalı güç kapısının 70 erişilebilir durumunu taradı. Bu küçük modelin denetimidir, tüm simülatörün ispatı değildir. Aynı seed ile çoklu batching ve tam güç kontrolü içeren ayrıntısız JSON çıktısı iki çalıştırmada bayt düzeyinde aynıydı.
 
 ## Gerçek iz ve yerel kalibrasyon
 

@@ -1,0 +1,123 @@
+namespace volt
+
+// Keep seed-level observations for alternate contrasts. A fixed horizon also
+// makes differences between power traces independent of their drain times.
+priv const HORIZON_US: u64 = 90000000
+priv const SEEDS: u64 = 30
+
+priv struct Contrast {
+    priv n: u64 = 0
+    priv wins: u64 = 0
+    priv cheaper: u64 = 0
+    priv saved_pct: f64 = 0.0
+    priv saved_j: f64 = 0.0
+    priv ttft_us: f64 = 0.0
+    priv tpot_us: f64 = 0.0
+    priv p95_us: f64 = 0.0
+    priv met: f64 = 0.0
+}
+
+priv fn contrast(mut c: Contrast, a: Report, b: Report) {
+    let pair = against(a, b)
+    assert pair.comparable && a.output_tokens == b.output_tokens
+    c.n += 1
+    if pair.energy_aware_wins { c.wins += 1 }
+    if pair.energy_saved_j > 0.0 { c.cheaper += 1 }
+    c.saved_pct += pair.energy_saved_pct ?? 0.0
+    c.saved_j += pair.energy_saved_j
+    c.ttft_us += (a.mean_ttft_us ?? 0.0) - (b.mean_ttft_us ?? 0.0)
+    c.tpot_us += (a.mean_tpot_us ?? 0.0) - (b.mean_tpot_us ?? 0.0)
+    c.p95_us += (a.p95_latency_us ?? 0).to_f64() - (b.p95_latency_us ?? 0).to_f64()
+    c.met += a.slo_met.to_f64() - b.slo_met.to_f64()
+}
+
+priv fn summarize_pairs(mut csv: str, key: str, c: Contrast) {
+    assert c.n == SEEDS
+    let n = c.n.to_f64()
+    csv.push("$key,${c.n},${c.wins},${c.cheaper},${c.saved_pct / n},${c.saved_j / n},${c.ttft_us / n},${c.tpot_us / n},${c.p95_us / n},${c.met / n}\n")
+}
+
+priv fn observations(mix: str, seed: u64, cap: str, groups: Vec<Group>, tokens: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rows = ""
+    for g in groups {
+        let mode = std.json.encode(g.batching)
+        for r in g.runs {
+            assert r.completed == 10000 && r.output_tokens == tokens && r.drained_us <= HORIZON_US
+            assert r.mean_ttft_us.is_some() && r.mean_tpot_us.is_some() && r.p95_latency_us.is_some()
+            assert r.energy_j > 0.0 && r.windows[r.windows.len() - 1].to_us == HORIZON_US
+            let name = std.json.encode(r.scheduler)
+            rows.push("$mix,$seed,$cap,$mode,$name,$HORIZON_US,${r.completed},${r.output_tokens},${r.batches},${r.model_loads},${r.energy_j},${std.json.encode(r.joules_per_slo)},${r.slo_met},${r.mean_ttft_us ?? 0.0},${r.mean_tpot_us ?? 0.0},${r.p95_latency_us ?? 0},${r.drained_us},${r.peak_queue},${r.interrupted}\n")
+        }
+    }
+    std.sys.Stdio.write_out(rows)?
+}
+
+// Legacy is the bundled reference. Controlled batching pairs are
+// greedy vs single, window vs greedy, and policy-window vs policy-now.
+priv fn sweep_mix(mut summary: str, kind: Workload, schedules: Vec<Vec<Limit>>) needs { std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let names = ["full", "half", "split"]
+    let modes: Vec<Batching> = [.Single, .Greedy, .Window, .PolicyNow, .PolicyWindow, .Legacy]
+    let policies: Vec<Policy> = [.Fifo, .LeastLoaded, .DeadlineAware, .EnergyAware]
+    let mix = std.json.encode(kind)
+    let p = synthetic()
+    let cfg = Settings { gpus: 64, coalesce_us: 8000 }
+    let matrix: Vec<Vec<Vec<Group>>> = []
+    for seed in 0..SEEDS {
+        let work = generate(kind, 10000, seed, 5000)
+        let tokens: u64 = 0
+        for length in work.outputs { tokens += length }
+        let cells: Vec<Vec<Group>> = []
+        for k in 0..schedules.len() {
+            let (horizon, groups) = replay(cfg, p, work, schedules[k], policies, modes, HORIZON_US)?
+            assert horizon == HORIZON_US
+            observations(mix, seed, names[k], groups, tokens)?
+            cells.push(move groups)
+        }
+        matrix.push(move cells)
+    }
+    for k in 0..names.len() {
+        for m in 0..modes.len() {
+            for i in 0..policies.len() {
+                let mode = std.json.encode(modes[m])
+                let policy = std.json.encode(policies[i])
+                let key = "$mix,${names[k]},$mode,$policy"
+                let order = Contrast {}
+                let timing = Contrast {}
+                let power_loss = Contrast {}
+                let split = Contrast {}
+                let score = Contrast {}
+                let reference = match modes[m] {
+                    .Greedy | .Window | .PolicyWindow => m - 1,
+                    _ => m,
+                }
+                for cells in matrix {
+                    let r: view Report = cells[k][m].runs[i]
+                    if i != 0 { contrast(mut order, r, cells[k][m].runs[0]) }
+                    if policies[i] is .EnergyAware { contrast(mut score, r, cells[k][m].runs[2]) }
+                    if reference != m { contrast(mut timing, r, cells[k][reference].runs[i]) }
+                    if k != 0 { contrast(mut power_loss, r, cells[0][m].runs[i]) }
+                    if k == 2 { contrast(mut split, r, cells[1][m].runs[i]) }
+                }
+                if order.n > 0 { summarize_pairs(mut summary, "$key,fifo", order) }
+                if score.n > 0 { summarize_pairs(mut summary, "$key,deadline-aware", score) }
+                if timing.n > 0 { summarize_pairs(mut summary, "$key,${std.json.encode(modes[reference])}", timing) }
+                if power_loss.n > 0 { summarize_pairs(mut summary, "$key,full", power_loss) }
+                if split.n > 0 { summarize_pairs(mut summary, "$key,half", split) }
+            }
+        }
+    }
+}
+
+priv fn sweep(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let schedules: Vec<Vec<Limit>> = [
+        [Limit { at: 0, mw: 22400000 }],
+        read_limits(file_text("scenarios/half.csv")?)?,
+        read_limits(file_text("scenarios/split.csv")?)?,
+    ]
+    std.sys.Stdio.write_out("workload,seed,power,batching,scheduler,horizon_us,completed,output_tokens,batches,loads,energy_j,joules_per_slo,slo_met,ttft_us,tpot_us,p95_us,drained_us,peak_queue,interrupted\n")?
+    let summary = "workload,power,batching,scheduler,vs,seeds,wins,cheaper,saved_pct,saved_j,delta_ttft_us,delta_tpot_us,delta_p95_us,delta_met\n"
+    for kind in [Workload.Normal, Workload.Burst, Workload.Mixed] {
+        sweep_mix(mut summary, kind, schedules)?
+    }
+    std.sys.write_text(path, summary)?
+}

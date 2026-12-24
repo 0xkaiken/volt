@@ -8,10 +8,23 @@ priv enum Policy {
     EnergyAware,
 }
 
+// Legacy reproduces the original coupling, also available as a reference arm.
+// Policy modes keep the scheduler's packing rule but force the timer on or off.
+@derive(Copy, Eq, cli.Value, std.Json)
+priv enum Batching {
+    @std.Json(rename_all: "kebab-case") Legacy,
+    Single,
+    Greedy,
+    Window,
+    PolicyNow,
+    PolicyWindow,
+}
+
 @derive(Copy)
 priv struct Settings {
     priv gpus: u64 = 64
     priv policy: Policy = .Fifo
+    priv batching: Batching = .Legacy
     priv coalesce_us: u64 = 8000
     priv details: bool = false
     priv paired: bool = false
@@ -55,24 +68,41 @@ priv fn service(p: Profile, o: Offer) -> u64 {
     load + p.prefill_us * o.prompts + decode_step(p, o.width) * o.predicted
 }
 
-// The energy policy can coalesce arrivals, but never waits for a future request
-// past the head's predicted slack. A change of head cannot extend an armed timer.
+// A change of head cannot extend an armed timer. The slack estimate uses only
+// the public ticket, even in the shared window treatment.
 priv fn wake_time(cfg: Settings, p: Profile, t: Ticket, pending: u64, now: u64, armed: u64) -> u64 {
-    if !(cfg.policy is .EnergyAware) || pending >= p.batch || cfg.coalesce_us == 0 { return now }
+    let wait = match cfg.batching {
+        .Legacy => cfg.policy is .EnergyAware,
+        .Window | .PolicyWindow => true,
+        .Single | .Greedy | .PolicyNow => false,
+    }
+    if !wait || pending >= p.batch || cfg.coalesce_us == 0 { return now }
     let cold = p.load_us + t.prompt * p.prefill_us + estimate(t) * p.decode_us
     if t.deadline <= now + cold { return now }
     std.num.min(armed, std.num.min(t.arrival + cfg.coalesce_us, t.deadline - cold))
 }
 
-priv fn choose(policy: Policy, p: Profile, offers: Vec<Offer>, t: Ticket, open: u64, now: u64) -> Option<u64> {
-    let best: Option<u64> = .None
-    let best_score: f64 = 0.0
+// In the shared regimes a scheduler selects an empty GPU for the head only.
+// Every subsequent lane uses the same next-fit rule, independent of its score.
+// On a homogeneous pool adding lanes cannot change which empty GPU ranks first.
+priv fn choose(cfg: Settings, p: Profile, offers: Vec<Offer>, t: Ticket, open: u64, now: u64, current: Option<u64>) -> Option<u64> {
+    let shared = cfg.batching is .Single | .Greedy | .Window
     let need = t.prompt + t.limit
     let capacity = kv_capacity(p)
+    if shared {
+        if !(cfg.batching is .Single) && current is .Some(i) &&
+            offers[i].width < p.batch && offers[i].reserved + need <= capacity {
+            return .Some(i)
+        }
+        if open == 0 { return .None }
+    }
+    let best: Option<u64> = .None
+    let best_score: f64 = 0.0
     for i in 0..offers.len() {
         let o = offers[i]
+        if shared && o.width != 0 { continue }
         if (o.width == 0 && open == 0) || o.width == p.batch || o.reserved + need > capacity { continue }
-        let score = match policy {
+        let score = match cfg.policy {
             .Fifo => return .Some(i),
             .LeastLoaded => (o.width * (MAX_REQUESTS + 1) + o.assigned).to_f64(),
             .DeadlineAware => service(p, extend(o, t)).to_f64(),

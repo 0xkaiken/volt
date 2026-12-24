@@ -9,7 +9,7 @@ test "CLI replays files across four policies on one common horizon" {
             "--gpus", "1", "--profile", "hand.json", "--power", "power.csv", "--trace", "work.csv",
             "--horizon-us", "10000", "--details", "--control",
         ])?
-        let result = experiment(args)?
+        let result = original(experiment(args)?)?
         assert result.runs.len() == 4 && result.offered == 1 && result.seed.is_none()
         for run in result.runs {
             assert run.completed == 1 && run.slo_met == 1 && run.requests[0].start_us == .Some(1000)
